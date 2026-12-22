@@ -1,0 +1,3861 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>KOMA M-01 — 原生 WebGL2 拍立得相机</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #eceee9;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    color: #2b2d2a;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas#gl {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: grab;
+    touch-action: none;
+  }
+  canvas#gl.dragging { cursor: grabbing; }
+  canvas#gl.pointer { cursor: pointer; }
+  canvas#gl.dial { cursor: ew-resize; }
+  canvas#gl.photo-grab { cursor: grab; }
+  canvas#gl.photo-dragging { cursor: grabbing; }
+
+  /* 极简工业设计图纸边角信息（Dieter Rams / TE 风格） */
+  .hud-corner {
+    position: fixed;
+    pointer-events: none;
+    letter-spacing: 0.08em;
+    font-size: 11px;
+    line-height: 1.5;
+    color: rgba(42, 45, 42, 0.72);
+    z-index: 10;
+  }
+  .hud-tl {
+    top: 20px;
+    left: 24px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .hud-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #ea541e;
+    flex-shrink: 0;
+  }
+  .hud-title {
+    font-weight: 700;
+    font-size: 12px;
+    letter-spacing: 0.16em;
+    color: #222421;
+  }
+  .hud-sub {
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    color: rgba(42, 45, 42, 0.56);
+  }
+  .hud-tr {
+    top: 20px;
+    right: 24px;
+    display: flex;
+    gap: 8px;
+    pointer-events: auto;
+  }
+  .hud-btn {
+    appearance: none;
+    border: 1px solid rgba(42, 45, 42, 0.18);
+    background: rgba(246, 247, 243, 0.78);
+    backdrop-filter: blur(6px);
+    color: #2b2d2a;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+  }
+  .hud-btn:hover {
+    background: rgba(255, 255, 255, 0.96);
+    border-color: rgba(42, 45, 42, 0.36);
+  }
+  .hud-btn:active { transform: translateY(1px); }
+  .hud-btn.active {
+    border-color: #ea541e;
+    color: #ea541e;
+  }
+  .hud-bl {
+    bottom: 18px;
+    left: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .hud-status {
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    color: #2b2d2a;
+    background: rgba(247, 248, 244, 0.82);
+    border: 1px solid rgba(42, 45, 42, 0.12);
+    border-radius: 6px;
+    padding: 4px 10px;
+    width: fit-content;
+    transition: opacity 0.25s ease;
+  }
+  .hud-tips {
+    font-size: 10px;
+    color: rgba(42, 45, 42, 0.56);
+    letter-spacing: 0.04em;
+  }
+  .hud-br {
+    bottom: 18px;
+    right: 24px;
+    text-align: right;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10px;
+    color: rgba(42, 45, 42, 0.5);
+  }
+  #webgl-error {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: #eceee9;
+    color: #222;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 24px;
+    z-index: 99;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div class="hud-corner hud-tl">
+  <span class="hud-dot"></span>
+  <div>
+    <div class="hud-title">KOMA M-01</div>
+    <div class="hud-sub">INSTANT CAMERA · 116mm f/11 · WEBGL2</div>
+  </div>
+</div>
+
+<div class="hud-corner hud-tr">
+  <button id="btn-rear" class="hud-btn" title="切换至背面查看单色点阵屏">背面屏幕</button>
+  <button id="btn-mute" class="hud-btn" title="开关合成音效">音效: 开</button>
+</div>
+
+<div class="hud-corner hud-bl">
+  <div id="hud-status" class="hud-status">待机中 · 点击右侧电源键开机</div>
+  <div class="hud-tips">拖拽旋转 · 滚轮缩放 · 点击电源/快门/仓门 · 拖动顶部金属曝光旋钮 · 拾起拖拽桌面照片</div>
+</div>
+
+<div class="hud-corner hud-br">
+  <div id="hud-readout">PWR OFF · EXP 0 · FILM 8/8</div>
+</div>
+
+<div id="webgl-error">
+  <div>
+    <h2 style="margin-bottom:8px;">当前浏览器不支持 WebGL2</h2>
+    <p style="font-size:13px;opacity:0.75;">请使用最新版 Chrome / Edge / Firefox 双击打开本文件。</p>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 1. 轻量级 3D 向量与矩阵数学库（列主序，适配 WebGL2）
+  // =========================================================================
+  const V3 = {
+    create: (x = 0, y = 0, z = 0) => [x, y, z],
+    add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+    sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+    scale: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+    dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+    cross: (a, b) => [
+      a[1] * b[2] - a[2] * b[1],
+      a[2] * b[0] - a[0] * b[2],
+      a[0] * b[1] - a[1] * b[0]
+    ],
+    len: (a) => Math.hypot(a[0], a[1], a[2]),
+    norm: (a) => {
+      const l = Math.hypot(a[0], a[1], a[2]) || 1e-8;
+      return [a[0] / l, a[1] / l, a[2] / l];
+    },
+    lerp: (a, b, t) => [
+      a[0] + (b[0] - a[0]) * t,
+      a[1] + (b[1] - a[1]) * t,
+      a[2] + (b[2] - a[2]) * t
+    ]
+  };
+
+  const M4 = {
+    identity() {
+      const m = new Float32Array(16);
+      m[0] = m[5] = m[10] = m[15] = 1;
+      return m;
+    },
+    mul(a, b) {
+      const out = new Float32Array(16);
+      for (let c = 0; c < 4; c++) {
+        const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
+        out[c * 4]     = a[0] * b0 + a[4] * b1 + a[8]  * b2 + a[12] * b3;
+        out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9]  * b2 + a[13] * b3;
+        out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+        out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+      }
+      return out;
+    },
+    translate(x, y, z) {
+      const m = M4.identity();
+      m[12] = x; m[13] = y; m[14] = z;
+      return m;
+    },
+    scale(x, y, z) {
+      const m = M4.identity();
+      m[0] = x; m[5] = y; m[10] = z;
+      return m;
+    },
+    rotX(r) {
+      const m = M4.identity(), c = Math.cos(r), s = Math.sin(r);
+      m[5] = c; m[6] = s; m[9] = -s; m[10] = c;
+      return m;
+    },
+    rotY(r) {
+      const m = M4.identity(), c = Math.cos(r), s = Math.sin(r);
+      m[0] = c; m[2] = -s; m[8] = s; m[10] = c;
+      return m;
+    },
+    rotZ(r) {
+      const m = M4.identity(), c = Math.cos(r), s = Math.sin(r);
+      m[0] = c; m[1] = s; m[4] = -s; m[5] = c;
+      return m;
+    },
+    perspective(fovy, aspect, near, far) {
+      const f = 1 / Math.tan(fovy * 0.5);
+      const nf = 1 / (near - far);
+      const m = new Float32Array(16);
+      m[0] = f / aspect;
+      m[5] = f;
+      m[10] = (far + near) * nf;
+      m[11] = -1;
+      m[14] = (2 * far * near) * nf;
+      return m;
+    },
+    lookAt(eye, target, up) {
+      const z = V3.norm(V3.sub(eye, target));
+      const x = V3.norm(V3.cross(up, z));
+      const y = V3.cross(z, x);
+      const m = new Float32Array(16);
+      m[0] = x[0]; m[4] = x[1]; m[8]  = x[2]; m[12] = -V3.dot(x, eye);
+      m[1] = y[0]; m[5] = y[1]; m[9]  = y[2]; m[13] = -V3.dot(y, eye);
+      m[2] = z[0]; m[6] = z[1]; m[10] = z[2]; m[14] = -V3.dot(z, eye);
+      m[3] = 0;    m[7] = 0;    m[11] = 0;    m[15] = 1;
+      return m;
+    },
+    invert(m) {
+      const inv = new Float32Array(16);
+      const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+      const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+      const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+      const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+
+      const b00 = a00 * a11 - a01 * a10;
+      const b01 = a00 * a12 - a02 * a10;
+      const b02 = a00 * a13 - a03 * a10;
+      const b03 = a01 * a12 - a02 * a11;
+      const b04 = a01 * a13 - a03 * a11;
+      const b05 = a02 * a13 - a03 * a12;
+      const b06 = a20 * a31 - a21 * a30;
+      const b07 = a20 * a32 - a22 * a30;
+      const b08 = a20 * a33 - a23 * a30;
+      const b09 = a21 * a32 - a22 * a31;
+      const b10 = a21 * a33 - a23 * a31;
+      const b11 = a22 * a33 - a23 * a32;
+
+      let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+      if (Math.abs(det) < 1e-10) return M4.identity();
+      det = 1.0 / det;
+
+      inv[0]  = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+      inv[1]  = (a02 * b10 - a01 * b11 - a03 * b09) * det;
+      inv[2]  = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+      inv[3]  = (a22 * b04 - a21 * b05 - a23 * b03) * det;
+      inv[4]  = (a12 * b08 - a10 * b11 - a13 * b07) * det;
+      inv[5]  = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+      inv[6]  = (a32 * b02 - a30 * b05 - a33 * b01) * det;
+      inv[7]  = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+      inv[8]  = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+      inv[9]  = (a01 * b08 - a00 * b10 - a03 * b06) * det;
+      inv[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+      inv[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
+      inv[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
+      inv[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+      inv[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
+      inv[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+      return inv;
+    },
+    normalMat3(m) {
+      const inv = M4.invert(m);
+      return new Float32Array([
+        inv[0], inv[4], inv[8],
+        inv[1], inv[5], inv[9],
+        inv[2], inv[6], inv[10]
+      ]);
+    },
+    transformPoint(m, p) {
+      const w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15] || 1;
+      return [
+        (m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12]) / w,
+        (m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13]) / w,
+        (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) / w
+      ];
+    },
+    transformDir(m, d) {
+      return [
+        m[0] * d[0] + m[4] * d[1] + m[8]  * d[2],
+        m[1] * d[0] + m[5] * d[1] + m[9]  * d[2],
+        m[2] * d[0] + m[6] * d[1] + m[10] * d[2]
+      ];
+    }
+  };
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  // =========================================================================
+  // 2. 工业设计尺寸常量（右手坐标系，+Z 正面，+Y 顶面，+X 右侧面）
+  // =========================================================================
+  const BODY = {
+    hx: 0.59,
+    hz: 0.38,
+    yBottom: 0.025,
+    yBack: 1.08,
+    yFront: 0.86,
+    radius: 0.068
+  };
+  const TOP_SLOPE_ANGLE = Math.atan2(BODY.yBack - BODY.yFront, BODY.hz * 2); // ~0.2818 rad
+  const TOP_NORMAL = V3.norm([0, BODY.hz * 2, BODY.yBack - BODY.yFront]);
+  const yTopAtZ = (z) => BODY.yBack + (BODY.yFront - BODY.yBack) * ((z + BODY.hz) / (BODY.hz * 2));
+
+  // 顶面控件坐标
+  const SHUTTER_POS = [0.35, yTopAtZ(0.11), 0.11];
+  const DIAL_POS = [-0.34, yTopAtZ(-0.02), -0.02];
+
+  // 正面控件坐标
+  const LENS_CENTER = [0.0, 0.44, BODY.hz];
+  const FLASH_CENTER = [-0.33, 0.675, BODY.hz];
+  const VF_CENTER = [0.37, 0.675, BODY.hz];
+  const METER_CENTER = [0.37, 0.525, BODY.hz];
+  const SLOT_CENTER = [0.0, 0.135, BODY.hz];
+
+  // 右侧面控件坐标
+  const POWER_POS = [BODY.hx, 0.725, 0.15];
+  const LED_POS = [BODY.hx, 0.798, 0.15];
+  const DOOR_PIVOT = [BODY.hx, 0.13, -0.11]; // 底边铰链中心
+  const DOOR_W = 0.36; // 沿 Z
+  const DOOR_H = 0.48; // 沿 Y
+
+  // 背面屏幕坐标
+  const SCREEN_CENTER = [-0.07, 0.65, -BODY.hz];
+  const SCREEN_W = 0.52;
+  const SCREEN_H = 0.29;
+
+  // =========================================================================
+  // 3. Web Audio API 程序化音效合成器（零外部音频文件）
+  // =========================================================================
+  class SoundSynth {
+    constructor() {
+      this.ctx = null;
+      this.muted = false;
+      this.noiseBuf = null;
+      this.chargeOsc = null;
+      this.chargeGain = null;
+    }
+
+    ensure() {
+      if (this.muted) return null;
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        this.ctx = new AC();
+        // 生成 2 秒白噪声缓存供反复使用
+        const len = this.ctx.sampleRate * 2;
+        const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+        this.noiseBuf = buf;
+      }
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+      return this.ctx;
+    }
+
+    // 塑料按键清脆咔哒声（按下+微小回弹）
+    playPlasticClick(pitch = 1.0, volume = 0.36) {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+
+      const makePulse = (t, freq, q, dur, amp) => {
+        const src = ctx.createBufferSource();
+        src.buffer = this.noiseBuf;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(freq * pitch, t);
+        bp.Q.setValueAtTime(q, t);
+
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(amp, t + 0.002);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+        src.connect(bp);
+        bp.connect(g);
+        g.connect(ctx.destination);
+        src.start(t);
+        src.stop(t + dur + 0.01);
+      };
+
+      // 主微动开关声
+      makePulse(now, 2400, 3.2, 0.022, volume);
+      makePulse(now, 720, 2.0, 0.032, volume * 0.55);
+      // 塑料帽回弹轻响
+      makePulse(now + 0.048, 3100, 4.0, 0.018, volume * 0.45);
+    }
+
+    // 金属曝光旋钮档位棘轮咔哒声
+    playDialDetent(step = 0) {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const pitch = 1.0 + step * 0.04;
+
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1650 * pitch, now);
+      osc.frequency.exponentialRampToValueAtTime(520 * pitch, now + 0.018);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.16, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.022);
+
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.026);
+
+      // 金属滚珠瞬间阻尼噪声
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuf;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'bandpass';
+      hp.frequency.setValueAtTime(4200 * pitch, now);
+      hp.Q.setValueAtTime(4.5, now);
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.22, now);
+      ng.gain.exponentialRampToValueAtTime(0.0001, now + 0.014);
+      src.connect(hp); hp.connect(ng); ng.connect(ctx.destination);
+      src.start(now); src.stop(now + 0.02);
+    }
+
+    // 镜筒伸缩微型电机嗡鸣
+    playLensMotor(extending = true) {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const dur = 0.36;
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(extending ? 185 : 220, now);
+      osc.frequency.linearRampToValueAtTime(extending ? 240 : 165, now + dur);
+
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'bandpass';
+      lp.frequency.setValueAtTime(520, now);
+      lp.Q.setValueAtTime(1.8, now);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.09, now + 0.04);
+      g.gain.setValueAtTime(0.08, now + dur - 0.07);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+      osc.connect(lp); lp.connect(g); g.connect(ctx.destination);
+      osc.start(now); osc.stop(now + dur + 0.02);
+
+      // 终点机械限位轻响
+      setTimeout(() => this.playPlasticClick(extending ? 1.15 : 0.85, 0.18), dur * 900);
+    }
+
+    // 闪光灯电容升调高频啸叫
+    playFlashCharge(duration = 2.0) {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      this.stopFlashCharge();
+      const now = ctx.currentTime;
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1650, now);
+      osc.frequency.exponentialRampToValueAtTime(8400, now + duration);
+
+      // 二次微弱谐波模拟升压变压器高频声
+      const osc2 = ctx.createOscillator();
+      osc2.type = 'triangle';
+      osc2.frequency.setValueAtTime(3300, now);
+      osc2.frequency.exponentialRampToValueAtTime(14500, now + duration);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.032, now + 0.14);
+      g.gain.linearRampToValueAtTime(0.024, now + duration * 0.65);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+      const g2 = ctx.createGain();
+      g2.gain.setValueAtTime(0.008, now);
+      g2.gain.exponentialRampToValueAtTime(0.0001, now + duration * 0.9);
+
+      osc.connect(g);
+      osc2.connect(g2);
+      g2.connect(g);
+      g.connect(ctx.destination);
+
+      osc.start(now);
+      osc2.start(now);
+      osc.stop(now + duration + 0.05);
+      osc2.stop(now + duration + 0.05);
+
+      this.chargeOsc = [osc, osc2];
+      this.chargeGain = g;
+    }
+
+    stopFlashCharge() {
+      if (this.chargeGain && this.ctx) {
+        try {
+          const now = this.ctx.currentTime;
+          this.chargeGain.gain.cancelScheduledValues(now);
+          this.chargeGain.gain.setTargetAtTime(0.0001, now, 0.02);
+        } catch (_) {}
+      }
+      this.chargeOsc = null;
+      this.chargeGain = null;
+    }
+
+    // 机械快门释放声 + 闪光灯轻微高压放电噼啪
+    playShutter() {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+
+      // 第一声：快门金属叶片瞬间释放
+      const src1 = ctx.createBufferSource();
+      src1.buffer = this.noiseBuf;
+      const bp1 = ctx.createBiquadFilter();
+      bp1.type = 'bandpass';
+      bp1.frequency.setValueAtTime(1950, now);
+      bp1.Q.setValueAtTime(1.6, now);
+      const g1 = ctx.createGain();
+      g1.gain.setValueAtTime(0.45, now);
+      g1.gain.exponentialRampToValueAtTime(0.0001, now + 0.038);
+      src1.connect(bp1); bp1.connect(g1); g1.connect(ctx.destination);
+      src1.start(now); src1.stop(now + 0.05);
+
+      // 低频机械腔体撞击
+      const thud = ctx.createOscillator();
+      thud.type = 'sine';
+      thud.frequency.setValueAtTime(195, now);
+      thud.frequency.exponentialRampToValueAtTime(58, now + 0.055);
+      const tg = ctx.createGain();
+      tg.gain.setValueAtTime(0.32, now);
+      tg.gain.exponentialRampToValueAtTime(0.0001, now + 0.06);
+      thud.connect(tg); tg.connect(ctx.destination);
+      thud.start(now); thud.stop(now + 0.07);
+
+      // 第二声：快门叶片复位（+52ms）
+      const t2 = now + 0.052;
+      const src2 = ctx.createBufferSource();
+      src2.buffer = this.noiseBuf;
+      const bp2 = ctx.createBiquadFilter();
+      bp2.type = 'bandpass';
+      bp2.frequency.setValueAtTime(2800, t2);
+      bp2.Q.setValueAtTime(2.4, t2);
+      const g2 = ctx.createGain();
+      g2.gain.setValueAtTime(0.30, t2);
+      g2.gain.exponentialRampToValueAtTime(0.0001, t2 + 0.028);
+      src2.connect(bp2); bp2.connect(g2); g2.connect(ctx.destination);
+      src2.start(t2); src2.stop(t2 + 0.04);
+    }
+
+    // 出片直流马达嗡嗡声与滚轴推纸声
+    playEjectMotor(duration = 1.25) {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+
+      // 主马达锯齿波 + 调制谐波
+      const osc1 = ctx.createOscillator();
+      osc1.type = 'sawtooth';
+      osc1.frequency.setValueAtTime(118, now);
+      osc1.frequency.linearRampToValueAtTime(152, now + 0.14);
+      osc1.frequency.setValueAtTime(148, now + duration - 0.15);
+      osc1.frequency.linearRampToValueAtTime(102, now + duration);
+
+      const osc2 = ctx.createOscillator();
+      osc2.type = 'square';
+      osc2.frequency.setValueAtTime(298, now);
+      osc2.frequency.linearRampToValueAtTime(340, now + 0.18);
+      osc2.frequency.linearRampToValueAtTime(260, now + duration);
+
+      const lfo = ctx.createOscillator();
+      lfo.frequency.setValueAtTime(26, now);
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.setValueAtTime(12, now);
+      lfo.connect(lfoGain);
+      lfoGain.connect(osc1.frequency);
+
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(420, now);
+      bp.Q.setValueAtTime(1.2, now);
+
+      const mg = ctx.createGain();
+      mg.gain.setValueAtTime(0.0001, now);
+      mg.gain.linearRampToValueAtTime(0.14, now + 0.06);
+      mg.gain.setValueAtTime(0.13, now + duration - 0.12);
+      mg.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+      const g2 = ctx.createGain();
+      g2.gain.setValueAtTime(0.28, now);
+
+      osc1.connect(bp);
+      osc2.connect(g2); g2.connect(bp);
+      bp.connect(mg);
+      mg.connect(ctx.destination);
+
+      // 滚轴磨纸轻沙沙声
+      const nSrc = ctx.createBufferSource();
+      nSrc.buffer = this.noiseBuf;
+      nSrc.loop = true;
+      const nBp = ctx.createBiquadFilter();
+      nBp.type = 'bandpass';
+      nBp.frequency.setValueAtTime(1600, now);
+      nBp.Q.setValueAtTime(1.0, now);
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.0001, now);
+      ng.gain.linearRampToValueAtTime(0.045, now + 0.08);
+      ng.gain.setValueAtTime(0.04, now + duration - 0.1);
+      ng.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      nSrc.connect(nBp); nBp.connect(ng); ng.connect(ctx.destination);
+
+      osc1.start(now); osc2.start(now); lfo.start(now); nSrc.start(now);
+      osc1.stop(now + duration + 0.03);
+      osc2.stop(now + duration + 0.03);
+      lfo.stop(now + duration + 0.03);
+      nSrc.stop(now + duration + 0.03);
+    }
+
+    // 相纸仓门开合 / 装入新相纸机械声
+    playDoor(opening = true) {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(opening ? 340 : 260, now);
+      osc.frequency.exponentialRampToValueAtTime(opening ? 130 : 95, now + 0.07);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.22, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+      osc.connect(g); g.connect(ctx.destination);
+      osc.start(now); osc.stop(now + 0.09);
+
+      this.playPlasticClick(opening ? 0.92 : 0.78, 0.28);
+    }
+
+    playReloadPack() {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      this.playPlasticClick(0.75, 0.34);
+      setTimeout(() => this.playDoor(false), 160);
+      setTimeout(() => this.playLensMotor(true), 240);
+    }
+
+    playPhotoTap(pickup = true) {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(pickup ? 1800 : 950, now);
+      bp.Q.setValueAtTime(1.5, now);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.14, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.045);
+      src.connect(bp); bp.connect(g); g.connect(ctx.destination);
+      src.start(now); src.stop(now + 0.05);
+    }
+  }
+
+  // =========================================================================
+  // 4. 程序化几何体构建器（纯 JS 生成全部 3D 网格）
+  // =========================================================================
+  class MeshBuilder {
+    constructor() {
+      this.pos = [];
+      this.norm = [];
+      this.uv = [];
+      this.idx = [];
+    }
+    addVertex(px, py, pz, nx, ny, nz, u = 0, v = 0) {
+      const id = this.pos.length / 3;
+      this.pos.push(px, py, pz);
+      this.norm.push(nx, ny, nz);
+      this.uv.push(u, v);
+      return id;
+    }
+    addTri(a, b, c) {
+      this.idx.push(a, b, c);
+    }
+    addQuad(a, b, c, d) {
+      this.idx.push(a, b, c, a, c, d);
+    }
+    merge(other, mat) {
+      const base = this.pos.length / 3;
+      const nm = mat ? M4.normalMat3(mat) : null;
+      for (let i = 0; i < other.pos.length; i += 3) {
+        let p = [other.pos[i], other.pos[i + 1], other.pos[i + 2]];
+        let n = [other.norm[i], other.norm[i + 1], other.norm[i + 2]];
+        if (mat) {
+          p = M4.transformPoint(mat, p);
+          n = V3.norm([
+            nm[0] * n[0] + nm[3] * n[1] + nm[6] * n[2],
+            nm[1] * n[0] + nm[4] * n[1] + nm[7] * n[2],
+            nm[2] * n[0] + nm[5] * n[1] + nm[8] * n[2]
+          ]);
+        }
+        this.pos.push(p[0], p[1], p[2]);
+        this.norm.push(n[0], n[1], n[2]);
+      }
+      for (let i = 0; i < other.uv.length; i++) this.uv.push(other.uv[i]);
+      for (let i = 0; i < other.idx.length; i++) this.idx.push(other.idx[i] + base);
+      return this;
+    }
+    upload(gl) {
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+
+      const bindBuf = (arr, loc, size) => {
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+        return buf;
+      };
+
+      bindBuf(this.pos, 0, 3);
+      bindBuf(this.norm, 1, 3);
+      bindBuf(this.uv, 2, 2);
+
+      const ibuf = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibuf);
+      const use32 = this.pos.length / 3 > 65535;
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, use32 ? new Uint32Array(this.idx) : new Uint16Array(this.idx), gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+
+      return {
+        vao,
+        count: this.idx.length,
+        type: use32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT
+      };
+    }
+  }
+
+  // 4.1 精确解析圆角楔形机身（6面内缩凸核 + 等半径球包络，法线完全连续光滑）
+  function buildRoundedWedge(hx, hz, yBottom, yBack, yFront, r, segs = 26) {
+    const mb = new MeshBuilder();
+    const nx = hx - r;
+    const nz = hz - r;
+    const nyBot = yBottom + r;
+    const nySlope = V3.norm([0, hz * 2, yBack - yFront]);
+    const yMid = (yBack + yFront) * 0.5;
+    const dTop = nySlope[1] * yMid - r;
+    const coreYTop = (z) => (dTop - nySlope[2] * z) / nySlope[1];
+
+    // 将立方体球面坐标投影到圆角楔形表面：先找内缩核心凸包上的最近点
+    function projectToRoundedWedge(qx, qy, qz) {
+      // 将单位立方体点 [-1,1]^3 放大到机身外包络之外做最近点投影
+      const px = qx * (hx + 0.15);
+      const pz = qz * (hz + 0.15);
+      const yTopMax = Math.max(yBack, yFront) + 0.15;
+      const py = lerp(yBottom - 0.15, yTopMax, qy * 0.5 + 0.5);
+
+      // 1) 先约束在 X 范围 [-nx, +nx]
+      const cx = clamp(px, -nx, nx);
+      // 2) 在 2D (z, y) 梯形内缩核心中求 (pz, py) 的精确最近点
+      const z0 = -nz, z1 = nz;
+      const y0 = nyBot;
+      const yTop0 = coreYTop(z0);
+      const yTop1 = coreYTop(z1);
+
+      // 检查是否在梯形内部
+      const inTrap = (pz >= z0 && pz <= z1 && py >= y0 && (nySlope[1] * py + nySlope[2] * pz <= dTop));
+      let cz = pz, cy = py;
+      if (!inTrap) {
+        // 梯形的 4 条边
+        const edges = [
+          [z0, y0, z1, y0],       // 底边
+          [z1, y0, z1, yTop1],    // 前边
+          [z1, yTop1, z0, yTop0], // 顶斜边
+          [z0, yTop0, z0, y0]     // 后边
+        ];
+        let bestDist = Infinity;
+        for (let i = 0; i < 4; i++) {
+          const [az, ay, bz, by] = edges[i];
+          const dz = bz - az, dy = by - ay;
+          const len2 = dz * dz + dy * dy || 1e-8;
+          const t = clamp(((pz - az) * dz + (py - ay) * dy) / len2, 0, 1);
+          const sz = az + dz * t, sy = ay + dy * t;
+          const d2 = (pz - sz) ** 2 + (py - sy) ** 2;
+          if (d2 < bestDist) {
+            bestDist = d2;
+            cz = sz;
+            cy = sy;
+          }
+        }
+      }
+
+      // 方向向量 (p - core) 归一化即为精确等半径圆角法线
+      const dx = px - cx, dy = py - cy, dz = pz - cz;
+      const len = Math.hypot(dx, dy, dz) || 1e-8;
+      const nrm = [dx / len, dy / len, dz / len];
+      const pos = [cx + nrm[0] * r, cy + nrm[1] * r, cz + nrm[2] * r];
+      return { pos, nrm };
+    }
+
+    // 构造 6 个细分立方体面，并对边缘加密采样，让倒角高光极度顺滑
+    const warp = (t) => {
+      // 在 [-1, 1] 两端加密，平面中央均匀
+      const s = Math.sign(t), a = Math.abs(t);
+      return s * (0.45 * a + 0.55 * Math.pow(a, 0.72));
+    };
+
+    const faces = [
+      { dir: [ 1, 0, 0], u: [0, 0, -1], v: [0, 1, 0] }, // +X
+      { dir: [-1, 0, 0], u: [0, 0,  1], v: [0, 1, 0] }, // -X
+      { dir: [ 0, 1, 0], u: [1, 0,  0], v: [0, 0, -1] }, // +Y
+      { dir: [ 0,-1, 0], u: [1, 0,  0], v: [0, 0,  1] }, // -Y
+      { dir: [ 0, 0, 1], u: [1, 0,  0], v: [0, 1,  0] }, // +Z
+      { dir: [ 0, 0,-1], u: [-1,0,  0], v: [0, 1,  0] }  // -Z
+    ];
+
+    for (const f of faces) {
+      const start = mb.pos.length / 3;
+      for (let j = 0; j <= segs; j++) {
+        const vj = warp((j / segs) * 2 - 1);
+        for (let i = 0; i <= segs; i++) {
+          const ui = warp((i / segs) * 2 - 1);
+          const qx = f.dir[0] + f.u[0] * ui + f.v[0] * vj;
+          const qy = f.dir[1] + f.u[1] * ui + f.v[1] * vj;
+          const qz = f.dir[2] + f.u[2] * ui + f.v[2] * vj;
+          const { pos, nrm } = projectToRoundedWedge(qx, qy, qz);
+          mb.addVertex(pos[0], pos[1], pos[2], nrm[0], nrm[1], nrm[2], i / segs, j / segs);
+        }
+      }
+      const stride = segs + 1;
+      for (let j = 0; j < segs; j++) {
+        for (let i = 0; i < segs; i++) {
+          const a = start + j * stride + i;
+          const b = a + 1;
+          const c = a + stride + 1;
+          const d = a + stride;
+          mb.addQuad(a, b, c, d);
+        }
+      }
+    }
+    return mb;
+  }
+
+  // 4.2 圆角长方体（用于按键、仓门、闪光灯框、取景器框、底座等）
+  function buildRoundedBox(w, h, d, r, segs = 10) {
+    const hx = w * 0.5, hy = h * 0.5, hz = d * 0.5;
+    const rr = Math.min(r, hx * 0.9, hy * 0.9, hz * 0.9);
+    const ix = hx - rr, iy = hy - rr, iz = hz - rr;
+    const mb = new MeshBuilder();
+    const faces = [
+      { dir: [ 1, 0, 0], u: [0, 0, -1], v: [0, 1, 0] },
+      { dir: [-1, 0, 0], u: [0, 0,  1], v: [0, 1, 0] },
+      { dir: [ 0, 1, 0], u: [1, 0,  0], v: [0, 0, -1] },
+      { dir: [ 0,-1, 0], u: [1, 0,  0], v: [0, 0,  1] },
+      { dir: [ 0, 0, 1], u: [1, 0,  0], v: [0, 1,  0] },
+      { dir: [ 0, 0,-1], u: [-1,0,  0], v: [0, 1,  0] }
+    ];
+    for (const f of faces) {
+      const start = mb.pos.length / 3;
+      for (let j = 0; j <= segs; j++) {
+        const vj = (j / segs) * 2 - 1;
+        for (let i = 0; i <= segs; i++) {
+          const ui = (i / segs) * 2 - 1;
+          const px = (f.dir[0] + f.u[0] * ui + f.v[0] * vj) * (hx + 0.1);
+          const py = (f.dir[1] + f.u[1] * ui + f.v[1] * vj) * (hy + 0.1);
+          const pz = (f.dir[2] + f.u[2] * ui + f.v[2] * vj) * (hz + 0.1);
+          const cx = clamp(px, -ix, ix);
+          const cy = clamp(py, -iy, iy);
+          const cz = clamp(pz, -iz, iz);
+          const n = V3.norm([px - cx, py - cy, pz - cz]);
+          mb.addVertex(cx + n[0] * rr, cy + n[1] * rr, cz + n[2] * rr, n[0], n[1], n[2], i / segs, j / segs);
+        }
+      }
+      const stride = segs + 1;
+      for (let j = 0; j < segs; j++) {
+        for (let i = 0; i < segs; i++) {
+          const a = start + j * stride + i;
+          mb.addQuad(a, a + 1, a + stride + 1, a + stride);
+        }
+      }
+    }
+    return mb;
+  }
+
+  // 4.3 通用旋转体（Lathe，绕 Z 轴或 Y 轴，生成同心镜筒台阶、光圈、滚花旋钮、快门帽）
+  // profile: 数组 [[r, axisPos], ...]
+  function buildLatheZ(profile, radialSegs = 64, knurlAmp = 0, knurlFreq = 36) {
+    const mb = new MeshBuilder();
+    const nP = profile.length;
+    for (let p = 0; p < nP - 1; p++) {
+      const [r0, z0] = profile[p];
+      const [r1, z1] = profile[p + 1];
+      const dr = r1 - r0, dz = z1 - z0;
+      const segLen = Math.hypot(dr, dz);
+      if (segLen < 1e-6) continue;
+      // 外法线（沿 profile 从后到前顺时针）
+      const nrBase = dz / segLen;
+      const nzBase = -dr / segLen;
+
+      const start = mb.pos.length / 3;
+      for (let i = 0; i <= radialSegs; i++) {
+        const u = i / radialSegs;
+        const a = u * Math.PI * 2;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        const kn = knurlAmp > 0 ? Math.sin(a * knurlFreq) * knurlAmp : 0;
+        const knDeriv = knurlAmp > 0 ? Math.cos(a * knurlFreq) * knurlAmp * knurlFreq : 0;
+
+        for (let k = 0; k < 2; k++) {
+          const r = (k === 0 ? r0 : r1) + (r0 > 0.005 && r1 > 0.005 ? kn : 0);
+          const z = k === 0 ? z0 : z1;
+          let nx = nrBase * ca - (knDeriv / Math.max(r, 0.05)) * sa * 0.25;
+          let ny = nrBase * sa + (knDeriv / Math.max(r, 0.05)) * ca * 0.25;
+          let nz = nzBase;
+          const nn = V3.norm([nx, ny, nz]);
+          mb.addVertex(r * ca, r * sa, z, nn[0], nn[1], nn[2], u, k);
+        }
+      }
+      for (let i = 0; i < radialSegs; i++) {
+        const a = start + i * 2;
+        mb.addQuad(a, a + 2, a + 3, a + 1);
+      }
+    }
+    return mb;
+  }
+
+  // 绕 Y 轴旋转体（用于顶部旋钮与快门键）
+  function buildLatheY(profile, radialSegs = 72, knurlAmp = 0, knurlFreq = 42, knurlMaskFn = null) {
+    const mb = new MeshBuilder();
+    const nP = profile.length;
+    for (let p = 0; p < nP - 1; p++) {
+      const [r0, y0] = profile[p];
+      const [r1, y1] = profile[p + 1];
+      const dr = r1 - r0, dy = y1 - y0;
+      const segLen = Math.hypot(dr, dy);
+      if (segLen < 1e-6) continue;
+      const nrBase = dy / segLen;
+      const nyBase = -dr / segLen;
+      const useKnurl = knurlAmp > 0 && (!knurlMaskFn || knurlMaskFn(p, r0, y0, r1, y1));
+
+      const start = mb.pos.length / 3;
+      for (let i = 0; i <= radialSegs; i++) {
+        const u = i / radialSegs;
+        const a = u * Math.PI * 2;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        const kn = useKnurl ? Math.sin(a * knurlFreq) * knurlAmp : 0;
+        const knD = useKnurl ? Math.cos(a * knurlFreq) * knurlAmp * knurlFreq : 0;
+
+        for (let k = 0; k < 2; k++) {
+          const r = (k === 0 ? r0 : r1) + kn;
+          const y = k === 0 ? y0 : y1;
+          const nx = nrBase * ca + (knD / Math.max(r, 0.05)) * sa * 0.25;
+          const nz = -nrBase * sa + (knD / Math.max(r, 0.05)) * ca * 0.25;
+          const nn = V3.norm([nx, nyBase, nz]);
+          mb.addVertex(r * ca, y, -r * sa, nn[0], nn[1], nn[2], u, k);
+        }
+      }
+      for (let i = 0; i < radialSegs; i++) {
+        const a = start + i * 2;
+        mb.addQuad(a, a + 2, a + 3, a + 1);
+      }
+    }
+    return mb;
+  }
+
+  // 4.4 球冠弧面玻璃镜片（朝 +Z 凸起，平滑法线）
+  function buildLensDome(radius, bulge, rings = 18, segs = 48) {
+    const mb = new MeshBuilder();
+    const start = mb.pos.length / 3;
+    for (let j = 0; j <= rings; j++) {
+      const v = j / rings;
+      const r = v * radius;
+      // 抛物/球面弧度
+      const z = bulge * (1.0 - v * v);
+      const dzdr = -2.0 * bulge * v / radius;
+      const nLen = Math.hypot(dzdr, 1.0);
+      const nr = -dzdr / nLen;
+      const nz = 1.0 / nLen;
+      for (let i = 0; i <= segs; i++) {
+        const u = i / segs;
+        const a = u * Math.PI * 2;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        mb.addVertex(r * ca, r * sa, z, nr * ca, nr * sa, nz, 0.5 + 0.5 * v * ca, 0.5 + 0.5 * v * sa);
+      }
+    }
+    const stride = segs + 1;
+    for (let j = 0; j < rings; j++) {
+      for (let i = 0; i < segs; i++) {
+        const a = start + j * stride + i;
+        mb.addQuad(a, a + stride, a + stride + 1, a + 1);
+      }
+    }
+    return mb;
+  }
+
+  // 4.5 矩形平面（朝 +Z）
+  function buildPlaneZ(w, h, segsX = 1, segsY = 1) {
+    const mb = new MeshBuilder();
+    for (let j = 0; j <= segsY; j++) {
+      const v = j / segsY;
+      for (let i = 0; i <= segsX; i++) {
+        const u = i / segsX;
+        mb.addVertex((u - 0.5) * w, (v - 0.5) * h, 0, 0, 0, 1, u, v);
+      }
+    }
+    const stride = segsX + 1;
+    for (let j = 0; j < segsY; j++) {
+      for (let i = 0; i < segsX; i++) {
+        const a = j * stride + i;
+        mb.addQuad(a, a + 1, a + stride + 1, a + stride);
+      }
+    }
+    return mb;
+  }
+
+  // 4.6 矩形中空画框（用于闪光灯/取景器/屏幕/出片口精致边框）
+  function buildFrameZ(outerW, outerH, innerW, innerH, depth, bevel = 0.006) {
+    const mb = new MeshBuilder();
+    const thickX = (outerW - innerW) * 0.5;
+    const thickY = (outerH - innerH) * 0.5;
+    // 上下两条横框 + 左右两条竖框
+    const topBar = buildRoundedBox(outerW, thickY, depth, bevel, 4);
+    const botBar = buildRoundedBox(outerW, thickY, depth, bevel, 4);
+    const leftBar = buildRoundedBox(thickX, innerH + bevel, depth, bevel, 4);
+    const rightBar = buildRoundedBox(thickX, innerH + bevel, depth, bevel, 4);
+    mb.merge(topBar, M4.translate(0, (innerH + thickY) * 0.5, 0));
+    mb.merge(botBar, M4.translate(0, -(innerH + thickY) * 0.5, 0));
+    mb.merge(leftBar, M4.translate(-(innerW + thickX) * 0.5, 0, 0));
+    mb.merge(rightBar, M4.translate((innerW + thickX) * 0.5, 0, 0));
+    return mb;
+  }
+
+  // 4.7 拍立得相纸网格（平躺在 XZ 平面，正面朝 +Y，含厚度，UV 精确对应整张卡片）
+  function buildPhotoCard(w = 0.64, h = 0.78, t = 0.007) {
+    const mb = new MeshBuilder();
+    const hw = w * 0.5, hh = h * 0.5, ht = t * 0.5;
+    // 正面 (+Y): UV (0,0) 左下角 -> (1,1) 右上角（朝 -Z 为上，+Z 为宽下边）
+    const f0 = mb.addVertex(-hw, ht,  hh, 0, 1, 0, 0, 0);
+    const f1 = mb.addVertex( hw, ht,  hh, 0, 1, 0, 1, 0);
+    const f2 = mb.addVertex( hw, ht, -hh, 0, 1, 0, 1, 1);
+    const f3 = mb.addVertex(-hw, ht, -hh, 0, 1, 0, 0, 1);
+    mb.addQuad(f0, f1, f2, f3);
+
+    // 背面 (-Y): UV 负数标记背面暗纸
+    const b0 = mb.addVertex(-hw, -ht, -hh, 0, -1, 0, -1, -1);
+    const b1 = mb.addVertex( hw, -ht, -hh, 0, -1, 0, -1, -1);
+    const b2 = mb.addVertex( hw, -ht,  hh, 0, -1, 0, -1, -1);
+    const b3 = mb.addVertex(-hw, -ht,  hh, 0, -1, 0, -1, -1);
+    mb.addQuad(b0, b1, b2, b3);
+
+    // 四周白纸厚边（UV 设在白边区域 0.02, 0.02）
+    const addSide = (p0, p1, p2, p3, n) => {
+      const i0 = mb.addVertex(p0[0], p0[1], p0[2], n[0], n[1], n[2], 0.01, 0.01);
+      const i1 = mb.addVertex(p1[0], p1[1], p1[2], n[0], n[1], n[2], 0.01, 0.01);
+      const i2 = mb.addVertex(p2[0], p2[1], p2[2], n[0], n[1], n[2], 0.01, 0.01);
+      const i3 = mb.addVertex(p3[0], p3[1], p3[2], n[0], n[1], n[2], 0.01, 0.01);
+      mb.addQuad(i0, i1, i2, i3);
+    };
+    addSide([-hw,-ht, hh], [ hw,-ht, hh], [ hw, ht, hh], [-hw, ht, hh], [0, 0, 1]);
+    addSide([ hw,-ht,-hh], [-hw,-ht,-hh], [-hw, ht,-hh], [ hw, ht,-hh], [0, 0,-1]);
+    addSide([ hw,-ht, hh], [ hw,-ht,-hh], [ hw, ht,-hh], [ hw, ht, hh], [1, 0, 0]);
+    addSide([-hw,-ht,-hh], [-hw,-ht, hh], [-hw, ht, hh], [-hw, ht,-hh], [-1,0, 0]);
+    return mb;
+  }
+
+  // =========================================================================
+  // 5. 程序化丝印标签图集生成器（Canvas 2D -> 2048x2048 四象限纹理）
+  // =========================================================================
+  function createSilkscreenTexture(gl) {
+    const size = 2048;
+    const half = size / 2;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, size, size);
+
+    const INK = '#151715';
+    const INK_SUB = '#333633';
+    const ACCENT = '#e84c14';
+
+    // 坐标映射帮助：与着色器里完全一致的平面投影坐标！
+    // 象限 (0,0) 正面 (+Z): x in [-0.59, 0.59] -> [0, half], y in [0.025, 0.90] -> [half, 0]
+    const frontXY = (x, y) => [
+      ((x + BODY.hx) / (BODY.hx * 2)) * half,
+      (1 - (y - BODY.yBottom) / (0.90 - BODY.yBottom)) * half
+    ];
+
+    // 象限 (1,0) 顶面 (+Y): x in [-0.59, 0.59] -> [half, size], z in [-0.38, 0.38] -> [0, half]
+    const topXZ = (x, z) => [
+      half + ((x + BODY.hx) / (BODY.hx * 2)) * half,
+      ((z + BODY.hz) / (BODY.hz * 2)) * half
+    ];
+
+    // 象限 (0,1) 右侧面 (+X): 面向观众时左为 +Z、右为 -Z，故 z in [0.38, -0.38] -> [0, half]
+    const rightZY = (z, y) => [
+      ((BODY.hz - z) / (BODY.hz * 2)) * half,
+      half + (1 - (y - BODY.yBottom) / (BODY.yBack - BODY.yBottom)) * half
+    ];
+
+    // 象限 (1,1) 背面 (-Z): x in [0.59, -0.59] (从背面正视左到右为 +X 到 -X) -> [half, size], y in [0.025, 1.08] -> [size, half]
+    const backXY = (x, y) => [
+      half + ((BODY.hx - x) / (BODY.hx * 2)) * half,
+      half + (1 - (y - BODY.yBottom) / (BODY.yBack - BODY.yBottom)) * half
+    ];
+
+    // --- 1. 正面丝印（象限 0,0）---
+    ctx.save();
+    ctx.textBaseline = 'middle';
+
+    // 品牌标识与型号（正面左下偏上，清爽克制）
+    let [px, py] = frontXY(-0.47, 0.445);
+    ctx.fillStyle = INK;
+    ctx.font = '800 48px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('KOMA', px, py);
+
+    // 品牌旁橙色小圆点
+    ctx.fillStyle = ACCENT;
+    ctx.beginPath();
+    ctx.arc(px + 162, py - 10, 7.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 型号与副标
+    [px, py] = frontXY(-0.47, 0.382);
+    ctx.fillStyle = INK_SUB;
+    ctx.font = '700 25px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('M-01   INSTANT', px, py);
+
+    // 极简分割横线
+    ctx.strokeStyle = 'rgba(21,23,21,0.52)';
+    ctx.lineWidth = 3.0;
+    ctx.beginPath();
+    ctx.moveTo(px, py + 26);
+    ctx.lineTo(px + 185, py + 26);
+    ctx.stroke();
+
+    // 镜头规格小字（正面右侧偏下，与品牌呼应）
+    [px, py] = frontXY(0.275, 0.380);
+    ctx.fillStyle = INK;
+    ctx.font = '700 24px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('116mm  f/11', px, py);
+    [px, py] = frontXY(0.275, 0.336);
+    ctx.fillStyle = INK_SUB;
+    ctx.font = '700 21px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('AUTO FOCUS', px, py);
+    [px, py] = frontXY(0.275, 0.296);
+    ctx.font = '600 18px ui-monospace, Menlo, monospace';
+    ctx.fillText('0.6m — ∞', px, py);
+
+    // 测光孔旁 AE 标
+    [px, py] = frontXY(0.268, 0.525);
+    ctx.fillStyle = INK;
+    ctx.font = '700 21px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('AE', px, py);
+
+    // 闪光灯下方极细小标
+    [px, py] = frontXY(-0.468, 0.562);
+    ctx.fillStyle = INK_SUB;
+    ctx.font = '700 19px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('ELECTRONIC FLASH', px, py);
+
+    // 镜头底座外侧 4 个精密十字基准刻线
+    const [lcx, lcy] = frontXY(LENS_CENTER[0], LENS_CENTER[1]);
+    ctx.strokeStyle = 'rgba(21,23,21,0.55)';
+    ctx.lineWidth = 3.0;
+    for (let a = 0; a < 4; a++) {
+      const ang = a * Math.PI * 0.5 + Math.PI * 0.25;
+      ctx.beginPath();
+      ctx.moveTo(lcx + Math.cos(ang) * 238, lcy + Math.sin(ang) * 276);
+      ctx.lineTo(lcx + Math.cos(ang) * 255, lcy + Math.sin(ang) * 296);
+      ctx.stroke();
+    }
+
+    // 出片口上方微型标线
+    [px, py] = frontXY(0.0, 0.184);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = INK_SUB;
+    ctx.font = '700 17px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('▼  FILM EJECT', px, py);
+    ctx.restore();
+
+    // --- 2. 顶面丝印（象限 1,0）---
+    ctx.save();
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    // 曝光旋钮周围精密刻度盘（圆心严格对应 DIAL_POS）
+    const [dcx, dcy] = topXZ(DIAL_POS[0], DIAL_POS[2]);
+    // 注意顶面 X 跨度 1.18 -> 1024px，Z 跨度 0.76 -> 1024px，两者缩放比例不同，用真实像素缩放保证正圆！
+    const scaleX = half / (BODY.hx * 2);
+    const scaleZ = half / (BODY.hz * 2);
+
+    // 5 档曝光刻度 (-2, -1, 0, +1, +2)，0 档指向 +Z（前向）
+    const stepRad = 0.56;
+    const labels = ['-2', '-1', '0', '+1', '+2'];
+    for (let s = -2; s <= 2; s++) {
+      const ang = s * stepRad;
+      const dirX = Math.sin(ang);
+      const dirZ = Math.cos(ang);
+      const rIn = 0.152;
+      const rOut = s === 0 ? 0.190 : 0.180;
+      ctx.strokeStyle = s === 0 ? ACCENT : INK;
+      ctx.lineWidth = s === 0 ? 6.0 : 4.2;
+      ctx.beginPath();
+      ctx.moveTo(dcx + dirX * rIn * scaleX, dcy + dirZ * rIn * scaleZ);
+      ctx.lineTo(dcx + dirX * rOut * scaleX, dcy + dirZ * rOut * scaleZ);
+      ctx.stroke();
+
+      const rLbl = 0.222;
+      ctx.fillStyle = s === 0 ? ACCENT : INK;
+      ctx.font = '800 28px "Helvetica Neue", Arial, sans-serif';
+      ctx.fillText(labels[s + 2], dcx + dirX * rLbl * scaleX, dcy + dirZ * rLbl * scaleZ);
+    }
+
+    // 曝光旋钮后方标注 EXPOSURE
+    let [tx, ty] = topXZ(DIAL_POS[0], DIAL_POS[2] - 0.195);
+    ctx.fillStyle = INK;
+    ctx.font = '800 25px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('EXPOSURE  EV', tx, ty);
+
+    // 快门键周围标注 SHUTTER
+    [tx, ty] = topXZ(SHUTTER_POS[0], SHUTTER_POS[2] - 0.145);
+    ctx.fillStyle = INK;
+    ctx.font = '800 24px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('SHUTTER', tx, ty);
+
+    // 顶面中央极简型号小字
+    [tx, ty] = topXZ(0.02, -0.23);
+    ctx.fillStyle = INK_SUB;
+    ctx.font = '700 22px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('KOMA  M-01  ·  OPTICAL INSTANT SYSTEM', tx, ty);
+    ctx.restore();
+
+    // --- 3. 右侧面丝印（象限 0,1）---
+    ctx.save();
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    // 电源键下方标注 POWER
+    let [rx, ry] = rightZY(POWER_POS[2], POWER_POS[1] - 0.088);
+    ctx.fillStyle = INK;
+    ctx.font = '800 26px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('POWER', rx, ry);
+
+    // 电源键旁 I/O 符号（在电源键左侧即 +Z 方向）
+    [rx, ry] = rightZY(POWER_POS[2] + 0.088, POWER_POS[1]);
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 3.8;
+    ctx.beginPath();
+    ctx.arc(rx, ry, 12, -Math.PI * 0.25, Math.PI * 1.25);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(rx, ry - 15);
+    ctx.lineTo(rx, ry - 2);
+    ctx.stroke();
+
+    // 仓门上方标注 FILM PACK
+    [rx, ry] = rightZY(-0.11, 0.672);
+    ctx.fillStyle = INK;
+    ctx.font = '800 26px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('FILM PACK', rx, ry);
+    [rx, ry] = rightZY(-0.11, 0.634);
+    ctx.fillStyle = ACCENT;
+    ctx.font = '800 21px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('▼  OPEN  ·  8 EXP', rx, ry);
+    ctx.restore();
+
+    // --- 4. 背面丝印（象限 1,1）---
+    ctx.save();
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+
+    // 屏幕上方小标
+    let [bx, by] = backXY(0.18, 0.848);
+    ctx.fillStyle = INK;
+    ctx.font = '700 21px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('DOT-MATRIX STATUS DISPLAY', bx, by);
+
+    // 取景器下方小标
+    [bx, by] = backXY(0.45, 0.558);
+    ctx.fillStyle = INK_SUB;
+    ctx.font = '700 18px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('VIEWFINDER', bx, by);
+
+    // 背面下部精工铭牌
+    [bx, by] = backXY(0.43, 0.34);
+    ctx.fillStyle = INK;
+    ctx.font = '800 36px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('KOMA', bx, by);
+    ctx.fillStyle = ACCENT;
+    ctx.beginPath();
+    ctx.arc(bx + 122, by - 8, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = INK;
+    ctx.font = '700 22px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('MODEL M-01   INSTANT CAMERA', bx, by + 36);
+    ctx.fillStyle = INK_SUB;
+    ctx.font = '600 18px ui-monospace, Menlo, monospace';
+    ctx.fillText('LENS 116mm f/11  ·  ISO 640  ·  AUTO EXPOSURE', bx, by + 68);
+    ctx.fillText('DESIGNED BY KOMA OPTICS LAB  ·  NO. 01-8420', bx, by + 96);
+
+    // 背面右侧防滑点阵印刷装饰（极简 Dieter Rams 网格点）
+    ctx.fillStyle = 'rgba(21,23,21,0.24)';
+    for (let r = 0; r < 6; r++) {
+      for (let c = 0; c < 4; c++) {
+        const [gx, gy] = backXY(-0.34 - c * 0.042, 0.22 + r * 0.042);
+        ctx.beginPath();
+        ctx.arc(gx, gy, 5.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const extAniso = gl.getExtension('EXT_texture_filter_anisotropic');
+    if (extAniso) {
+      const maxA = gl.getParameter(extAniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+      gl.texParameterf(gl.TEXTURE_2D, extAniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxA));
+    }
+    return tex;
+  }
+
+  // =========================================================================
+  // 6. GLSL ES 3.00 着色器源码
+  // =========================================================================
+
+  // 共享摄影棚环境光 + GGX PBR 函数片段
+  const PBR_COMMON_GLSL = `
+    const float PI = 3.14159265359;
+
+    float hash31(vec3 p) {
+      p = fract(p * 0.1031);
+      p += dot(p, p.yzx + 33.33);
+      return fract((p.x + p.y) * p.z);
+    }
+
+    float noise3(vec3 p) {
+      vec3 i = floor(p);
+      vec3 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      float n000 = hash31(i + vec3(0,0,0));
+      float n100 = hash31(i + vec3(1,0,0));
+      float n010 = hash31(i + vec3(0,1,0));
+      float n110 = hash31(i + vec3(1,1,0));
+      float n001 = hash31(i + vec3(0,0,1));
+      float n101 = hash31(i + vec3(1,0,1));
+      float n011 = hash31(i + vec3(0,1,1));
+      float n111 = hash31(i + vec3(1,1,1));
+      float nx00 = mix(n000, n100, f.x);
+      float nx10 = mix(n010, n110, f.x);
+      float nx01 = mix(n001, n101, f.x);
+      float nx11 = mix(n011, n111, f.x);
+      return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+    }
+
+    // 程序化专业摄影棚环境光（多组柔光箱 + 轮廓灯 + 暖白桌面反弹）
+    vec3 sampleStudioEnv(vec3 R, float rough) {
+      vec3 d = normalize(R);
+      float blur = mix(0.025, 0.55, rough * rough);
+
+      // 基础摄影棚渐变穹顶（上暖白、水平微灰、下暖灰白桌面反射）
+      vec3 skyLow  = vec3(0.76, 0.77, 0.75);
+      vec3 skyHigh = vec3(0.95, 0.96, 0.94);
+      vec3 ground  = vec3(0.72, 0.71, 0.67);
+      vec3 env = mix(ground, mix(skyLow, skyHigh, smoothstep(0.0, 0.85, d.y)), smoothstep(-0.18, 0.12, d.y));
+
+      // 1) 主顶置大柔光箱（偏前上方微暖）
+      vec3 kDir = normalize(vec3(-0.32, 0.86, 0.40));
+      float kDot = dot(d, kDir);
+      float keyBox = smoothstep(0.74 - blur * 0.75, 0.92 + blur * 0.08, kDot);
+      env += vec3(1.55, 1.50, 1.42) * keyBox * mix(1.0, 0.42, rough);
+
+      // 2) 右侧冷白条形柔光箱（拉丝金属与倒角高光极佳）
+      vec3 sDir = normalize(vec3(0.84, 0.36, 0.40));
+      float sDot = dot(d, sDir);
+      float sideBox = smoothstep(0.82 - blur * 0.65, 0.96, sDot);
+      env += vec3(1.25, 1.32, 1.40) * sideBox * mix(1.0, 0.38, rough);
+
+      // 3) 后上方轮廓灯（区分机身边缘与背景）
+      vec3 rDir = normalize(vec3(0.25, 0.65, -0.72));
+      float rimBox = smoothstep(0.80 - blur * 0.6, 0.95, dot(d, rDir));
+      env += vec3(0.95, 0.98, 1.05) * rimBox * mix(0.95, 0.35, rough);
+
+      // 4) 柔和暗旗吸光板（在镜片和金属上制造高级明暗反差）
+      vec3 flagDir = normalize(vec3(-0.78, 0.12, 0.60));
+      float darkFlag = smoothstep(0.72 - blur * 0.5, 0.92, dot(d, flagDir));
+      env *= mix(1.0, 0.48, darkFlag * (1.0 - rough * 0.65));
+
+      return env;
+    }
+
+    float D_GGX(float NoH, float a) {
+      float a2 = a * a;
+      float d = NoH * NoH * (a2 - 1.0) + 1.0;
+      return a2 / (PI * d * d + 1e-6);
+    }
+    float G_Schlick(float NoV, float NoL, float rough) {
+      float r = rough + 1.0;
+      float k = (r * r) / 8.0;
+      float gv = NoV / (NoV * (1.0 - k) + k);
+      float gl = NoL / (NoL * (1.0 - k) + k);
+      return gv * gl;
+    }
+    vec3 F_Schlick(float VoH, vec3 F0) {
+      return F0 + (1.0 - F0) * pow(clamp(1.0 - VoH, 0.0, 1.0), 5.0);
+    }
+
+    vec3 evalDirectLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float metallic, float rough) {
+      vec3 H = normalize(V + L);
+      float NoL = max(dot(N, L), 0.0);
+      float NoV = max(dot(N, V), 0.001);
+      float NoH = max(dot(N, H), 0.0);
+      float VoH = max(dot(V, H), 0.0);
+      if (NoL <= 0.0) return vec3(0.0);
+
+      vec3 F0 = mix(vec3(0.04), albedo, metallic);
+      float a = max(rough * rough, 0.002);
+      float D = D_GGX(NoH, a);
+      float G = G_Schlick(NoV, NoL, rough);
+      vec3 F = F_Schlick(VoH, F0);
+
+      vec3 spec = (D * G * F) / (4.0 * NoV * NoL + 0.001);
+      vec3 kd = (1.0 - F) * (1.0 - metallic);
+      return (kd * albedo / PI + spec) * radiance * NoL;
+    }
+
+    vec3 acesToneMap(vec3 x) {
+      const float a = 2.51;
+      const float b = 0.03;
+      const float c = 2.43;
+      const float d = 0.59;
+      const float e = 0.14;
+      return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+    }
+  `;
+
+  // 6.1 主 3D 物体 PBR 着色器（区分塑料/拉丝金属/镜头镀膜玻璃/菲涅尔闪光灯窗/发光LED）
+  const PBR_VS = `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec3 aPos;
+    layout(location = 1) in vec3 aNorm;
+    layout(location = 2) in vec2 aUV;
+
+    uniform mat4 uProjView;
+    uniform mat4 uModel;
+    uniform mat3 uNormalMat;
+
+    out vec3 vWorldPos;
+    out vec3 vWorldNorm;
+    out vec3 vLocalPos;
+    out vec3 vLocalNorm;
+    out vec2 vUV;
+
+    void main() {
+      vec4 wp = uModel * vec4(aPos, 1.0);
+      vWorldPos = wp.xyz;
+      vWorldNorm = normalize(uNormalMat * aNorm);
+      vLocalPos = aPos;
+      vLocalNorm = normalize(aNorm);
+      vUV = aUV;
+      gl_Position = uProjView * wp;
+    }
+  `;
+
+  const PBR_FS = `#version 300 es
+    precision highp float;
+    in vec3 vWorldPos;
+    in vec3 vWorldNorm;
+    in vec3 vLocalPos;
+    in vec3 vLocalNorm;
+    in vec2 vUV;
+
+    uniform vec3 uCamPos;
+    uniform vec3 uAlbedo;
+    uniform float uMetallic;
+    uniform float uRoughness;
+    uniform int uMatType;
+    // 0: 哑光塑料(无丝印)  1: 哑光奶白机身塑料(含丝印投影)  2: 拉丝金属(径向/柱面各向异性)
+    // 3: 镀膜光学玻璃      4: 半透明菲涅尔闪光灯窗           5: 发光灯管/LED
+    // 6: 哑光橡胶/细纹对焦环
+    uniform float uFlash;        // 闪光灯瞬态强度 0..1
+    uniform vec3 uFlashWorldPos; // 闪光灯世界坐标
+    uniform vec3 uEmissive;
+    uniform float uAlpha;
+    uniform float uHoverBoost;   // 悬停极微亮反馈
+    uniform sampler2D uSilkTex;
+
+    out vec4 fragColor;
+    ${PBR_COMMON_GLSL}
+
+    // 采样 4 象限平面投影丝印纹理
+    vec4 sampleBodySilk(vec3 lp, vec3 ln) {
+      vec4 col = vec4(0.0);
+      // 正面 (+Z)
+      float frontMask = smoothstep(0.86, 0.98, ln.z) * step(0.32, lp.z);
+      if (frontMask > 0.001) {
+        vec2 uv = vec2((lp.x + 0.59) / 1.18, 1.0 - (lp.y - 0.025) / (0.90 - 0.025));
+        if (uv.x > 0.01 && uv.x < 0.99 && uv.y > 0.01 && uv.y < 0.99) {
+          vec4 s = texture(uSilkTex, uv * 0.5);
+          col = mix(col, s, frontMask * s.a);
+        }
+      }
+      // 顶面 (倾斜法线约 (0, 0.96, 0.28))
+      vec3 topN = normalize(vec3(0.0, 0.76, 0.22));
+      float topMask = smoothstep(0.88, 0.98, dot(ln, topN)) * step(0.75, lp.y);
+      if (topMask > 0.001) {
+        vec2 uv = vec2((lp.x + 0.59) / 1.18, (lp.z + 0.38) / 0.76);
+        if (uv.x > 0.02 && uv.x < 0.98 && uv.y > 0.02 && uv.y < 0.98) {
+          vec4 s = texture(uSilkTex, vec2(0.5 + uv.x * 0.5, uv.y * 0.5));
+          col = mix(col, s, topMask * s.a);
+        }
+      }
+      // 右侧面 (+X)：面向观众时左为 +Z、右为 -Z
+      float rightMask = smoothstep(0.88, 0.98, ln.x) * step(0.54, lp.x);
+      if (rightMask > 0.001) {
+        vec2 uv = vec2((0.38 - lp.z) / 0.76, 1.0 - (lp.y - 0.025) / (1.08 - 0.025));
+        if (uv.x > 0.02 && uv.x < 0.98 && uv.y > 0.02 && uv.y < 0.98) {
+          vec4 s = texture(uSilkTex, vec2(uv.x * 0.5, 0.5 + uv.y * 0.5));
+          col = mix(col, s, rightMask * s.a);
+        }
+      }
+      // 背面 (-Z)
+      float backMask = smoothstep(0.88, 0.98, -ln.z) * step(lp.z, -0.32);
+      if (backMask > 0.001) {
+        vec2 uv = vec2((0.59 - lp.x) / 1.18, 1.0 - (lp.y - 0.025) / (1.08 - 0.025));
+        if (uv.x > 0.02 && uv.x < 0.98 && uv.y > 0.02 && uv.y < 0.98) {
+          vec4 s = texture(uSilkTex, vec2(0.5 + uv.x * 0.5, 0.5 + uv.y * 0.5));
+          col = mix(col, s, backMask * s.a);
+        }
+      }
+      return col;
+    }
+
+    // 镜头薄膜干涉增透镀膜色谱（根据入射角）
+    vec3 lensCoatingTint(float NoV) {
+      float phase = 3.2 + (1.0 - NoV) * 4.2;
+      vec3 irid = 0.5 + 0.5 * cos(phase + vec3(0.0, 2.05, 4.15));
+      // 偏向经典蔡司/徕卡蓝绿-洋红多层镀膜
+      return mix(vec3(0.18, 0.62, 0.55), vec3(0.45, 0.32, 0.88), irid.b) * 0.75 + irid * 0.25;
+    }
+
+    void main() {
+      vec3 N = normalize(vWorldNorm);
+      vec3 V = normalize(uCamPos - vWorldPos);
+      vec3 albedo = uAlbedo;
+      float metallic = uMetallic;
+      float rough = uRoughness;
+      float alpha = uAlpha;
+      vec3 emissive = uEmissive;
+
+      // 材质细节程序化微纹理
+      if (uMatType == 0 || uMatType == 1) {
+        // 哑光塑料微米级细腻磨砂颗粒
+        float grain = noise3(vLocalPos * 145.0) - 0.5;
+        float grain2 = noise3(vLocalPos * 320.0) - 0.5;
+        vec3 tang = normalize(cross(N, abs(N.y) < 0.9 ? vec3(0,1,0) : vec3(1,0,0)));
+        vec3 bitang = cross(N, tang);
+        N = normalize(N + (tang * grain + bitang * grain2) * 0.022);
+        rough = clamp(rough + grain * 0.04, 0.20, 0.72);
+
+        // 机身丝印投影
+        if (uMatType == 1) {
+          vec4 silk = sampleBodySilk(vLocalPos, normalize(vLocalNorm));
+          if (silk.a > 0.01) {
+            albedo = mix(albedo, silk.rgb, silk.a * 0.94);
+            rough = mix(rough, 0.30, silk.a * 0.65); // 丝印油墨轻微平滑光泽
+          }
+          // 轻微边缘接缝感与塑料底部自然微暖遮蔽
+          float ao = smoothstep(0.02, 0.22, vLocalPos.y);
+          albedo *= mix(0.92, 1.0, ao);
+        }
+      } else if (uMatType == 2) {
+        // 拉丝金属：顶部放射/同心圆拉丝，侧面环向拉丝
+        float topness = abs(vLocalNorm.y);
+        float angle = atan(vLocalPos.z, vLocalPos.x);
+        float radial = length(vLocalPos.xz);
+        float brush = 0.0;
+        if (topness > 0.6) {
+          // 旋钮顶面同心圆车削精加工拉丝
+          brush = sin(radial * 420.0) * 0.5 + (noise3(vec3(radial * 260.0, angle * 3.0, 1.0)) - 0.5);
+          // 旋钮顶面方向指针槽（位于 +Z 方向，高辨识度工业橙指针）
+          if (vLocalPos.z > 0.022 && vLocalPos.z < 0.126 && abs(vLocalPos.x) < 0.014 && vLocalPos.y > 0.055) {
+            albedo = vec3(0.92, 0.29, 0.08);
+            metallic = 0.02;
+            rough = 0.34;
+          }
+        } else {
+          // 侧面精密水平/圆周拉丝
+          brush = noise3(vec3(vLocalPos.y * 280.0, vLocalPos.z * 280.0, angle * 4.0)) - 0.5;
+        }
+        rough = clamp(rough + brush * 0.09, 0.12, 0.42);
+        // 各向异性切线微扰
+        vec3 tang = normalize(cross(N, abs(N.y) < 0.9 ? vec3(0,1,0) : vec3(1,0,0)));
+        N = normalize(N + tang * brush * 0.055);
+      } else if (uMatType == 6) {
+        // 对焦环/橡胶件细纹微颗粒 + 镜头对焦刻度感
+        float g = noise3(vLocalPos * 220.0) - 0.5;
+        rough = clamp(rough + g * 0.08, 0.45, 0.88);
+        // 若位于镜筒外圈，绘制极细微的白色对焦刻度线
+        if (abs(vLocalNorm.z) < 0.35 && vLocalPos.z > 0.04 && vLocalPos.z < 0.085) {
+          float ang = atan(vLocalPos.y, vLocalPos.x);
+          float tick = smoothstep(0.92, 0.99, cos(ang * 24.0));
+          float band = smoothstep(0.045, 0.052, vLocalPos.z) * (1.0 - smoothstep(0.068, 0.075, vLocalPos.z));
+          albedo = mix(albedo, vec3(0.84, 0.85, 0.82), tick * band * 0.72);
+        }
+      } else if (uMatType == 3) {
+        // 镀膜光学玻璃镜片：透明深邃 + 薄膜干涉彩虹反光 + 锐利柔光箱倒影
+        float NoV = max(dot(N, V), 0.001);
+        vec3 R = reflect(-V, N);
+        vec3 envRef = sampleStudioEnv(R, 0.025);
+        vec3 coat = lensCoatingTint(NoV);
+        float fres = pow(1.0 - NoV, 3.6);
+
+        // 镜片边缘略带厚玻璃青暗色，中心通透
+        vec3 deepGlass = vec3(0.015, 0.025, 0.038);
+        vec3 specCol = envRef * mix(coat * 0.65, vec3(1.0), fres * 0.75);
+
+        // 额外主灯锐利高光点（双镜片反射感）
+        vec3 L1 = normalize(vec3(-0.35, 0.82, 0.55));
+        vec3 H1 = normalize(V + L1);
+        float glint1 = pow(max(dot(N, H1), 0.0), 260.0);
+        vec3 L2 = normalize(vec3(0.75, 0.35, 0.60));
+        vec3 H2 = normalize(V + L2);
+        float glint2 = pow(max(dot(N, H2), 0.0), 180.0);
+
+        vec3 color = deepGlass + specCol * (0.28 + 0.85 * fres)
+                   + vec3(0.85, 0.95, 1.0) * glint1 * 2.2
+                   + coat * glint2 * 1.4;
+        // 闪光灯短暂照亮镜片前缘
+        color += vec3(1.0, 0.97, 0.90) * uFlash * 0.35 * (0.3 + fres);
+
+        color = acesToneMap(color);
+        color = pow(color, vec3(1.0 / 2.2));
+        fragColor = vec4(color, clamp(uAlpha + fres * 0.55 + glint1 * 0.5, 0.0, 0.96));
+        return;
+      } else if (uMatType == 4) {
+        // 半透明菲涅尔闪光灯窗：纵向微棱镜锯齿 + 同心菲涅尔环法线扰动
+        vec2 p = vUV * 2.0 - 1.0; // -1..1
+        // 细密纵向棱镜条纹 + 椭圆菲涅尔扩散纹
+        float vRibs = sin(p.x * 78.0);
+        float rEllip = length(vec2(p.x * 1.15, p.y * 0.72));
+        float fRings = sin(rEllip * 34.0);
+        float microRib = cos(p.y * 52.0) * 0.22;
+
+        vec3 tang = normalize(cross(N, vec3(0.0, 1.0, 0.0)));
+        vec3 bitang = cross(N, tang);
+        vec3 Nf = normalize(N + tang * (vRibs * 0.34 + p.x * fRings * 0.16)
+                              + bitang * (p.y * fRings * 0.18 + microRib * 0.15));
+
+        float NoV = max(dot(Nf, V), 0.001);
+        vec3 R = reflect(-V, Nf);
+        vec3 envRef = sampleStudioEnv(R, 0.14);
+        float fres = pow(1.0 - NoV, 2.8);
+
+        // 内部银色反射碗透过菲涅尔条纹的柔和亮度 + 水平氙气灯管轮廓
+        float tubeGlow = exp(-abs(p.y) * 5.2) * (1.0 - smoothstep(0.68, 0.94, abs(p.x)));
+        float bowlBright = (0.42 + 0.32 * (1.0 - rEllip * 0.55)) * (0.85 + 0.15 * vRibs);
+        vec3 innerCol = mix(vec3(0.62, 0.66, 0.70), vec3(0.92, 0.95, 0.98), tubeGlow * 0.75) * bowlBright;
+
+        vec3 color = innerCol * 0.65 + envRef * (0.35 + 0.65 * fres);
+        // 闪光爆亮：中心暖白过曝 + 菲涅尔棱镜星芒散射
+        if (uFlash > 0.001) {
+          float core = exp(-rEllip * 1.45) * 1.6 + 0.55;
+          vec3 burst = mix(vec3(1.0, 0.90, 0.72), vec3(1.0, 0.99, 0.96), clamp(uFlash, 0.0, 1.0));
+          color += burst * uFlash * 8.5 * core * (0.8 + 0.3 * abs(vRibs));
+        }
+
+        color = acesToneMap(color);
+        color = pow(color, vec3(1.0 / 2.2));
+        fragColor = vec4(color, clamp(0.66 + fres * 0.25 + uFlash * 0.34, 0.0, 0.99));
+        return;
+      } else if (uMatType == 5) {
+        // 自发光指示灯 / 内部灯管
+        vec3 col = acesToneMap(uAlbedo * 0.25 + emissive);
+        col = pow(col, vec3(1.0 / 2.2));
+        fragColor = vec4(col, 1.0);
+        return;
+      }
+
+      // 悬停可交互部件时极克制的高光提亮（不破坏工业质感）
+      albedo += vec3(0.045) * uHoverBoost;
+
+      // 摄影棚主光源 + 辅助补光 + 轮廓光（柔和均衡，避免顶面过曝洗白丝印）
+      vec3 Lo = vec3(0.0);
+      Lo += evalDirectLight(N, V, normalize(vec3(-0.42, 0.78, 0.58)), vec3(1.36, 1.32, 1.26), albedo, metallic, rough);
+      Lo += evalDirectLight(N, V, normalize(vec3( 0.85, 0.35, 0.45)), vec3(0.86, 0.90, 0.96), albedo, metallic, rough);
+      Lo += evalDirectLight(N, V, normalize(vec3( 0.15, 0.52,-0.84)), vec3(0.66, 0.69, 0.74), albedo, metallic, rough);
+
+      // 闪光灯瞬态点光源（打亮整个机身与周围）
+      if (uFlash > 0.001) {
+        vec3 toFlash = uFlashWorldPos - vWorldPos;
+        float dist = length(toFlash);
+        vec3 Lf = toFlash / max(dist, 0.05);
+        float atten = 1.0 / (0.28 + dist * dist * 0.95);
+        Lo += evalDirectLight(N, V, Lf, vec3(5.8, 5.5, 4.9) * uFlash * atten, albedo, metallic, rough);
+        // 环境漫反射回弹打亮
+        Lo += albedo * vec3(0.45, 0.43, 0.39) * uFlash * (1.0 - metallic);
+      }
+
+      // 程序化摄影棚 IBL（漫反射 + 镜面反射）
+      float NoV = max(dot(N, V), 0.001);
+      vec3 F0 = mix(vec3(0.04), albedo, metallic);
+      vec3 F = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NoV, 5.0);
+      vec3 R = reflect(-V, N);
+
+      vec3 irradiance = sampleStudioEnv(N, 0.92);
+      vec3 prefiltered = sampleStudioEnv(R, rough);
+
+      vec3 kD = (1.0 - F) * (1.0 - metallic);
+      vec3 ambient = kD * albedo * irradiance * 0.46 + prefiltered * F * mix(0.88, 0.28, rough);
+
+      // 塑料轻微边缘丝缎散射
+      if (uMatType == 0 || uMatType == 1) {
+        ambient += albedo * pow(1.0 - NoV, 3.2) * 0.06;
+      }
+
+      vec3 color = ambient + Lo + emissive;
+      color = acesToneMap(color);
+      color = pow(color, vec3(1.0 / 2.2));
+      fragColor = vec4(color, alpha);
+    }
+  `;
+
+  // 6.2 背面单色点阵屏着色器（纯 SDF 逐像素绘制：剩余张数、曝光档位、闪光灯充电进度、电量格）
+  const SCREEN_VS = `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec3 aPos;
+    layout(location = 1) in vec3 aNorm;
+    layout(location = 2) in vec2 aUV;
+
+    uniform mat4 uProjView;
+    uniform mat4 uModel;
+    uniform mat3 uNormalMat;
+
+    out vec3 vWorldPos;
+    out vec3 vWorldNorm;
+    out vec2 vUV;
+
+    void main() {
+      vec4 wp = uModel * vec4(aPos, 1.0);
+      vWorldPos = wp.xyz;
+      vWorldNorm = normalize(uNormalMat * aNorm);
+      vUV = aUV;
+      gl_Position = uProjView * wp;
+    }
+  `;
+
+  const SCREEN_FS = `#version 300 es
+    precision highp float;
+    in vec3 vWorldPos;
+    in vec3 vWorldNorm;
+    in vec2 vUV;
+
+    uniform vec3 uCamPos;
+    uniform float uPower;       // 0..1 亮屏渐变
+    uniform float uTime;
+    uniform int uFilmCount;     // 0..8
+    uniform int uExpStep;       // -2..+2
+    uniform float uFlashCharge; // 0..1
+    uniform int uFlashReady;    // 0 or 1
+    uniform float uDoorOpen;    // 0..1
+
+    out vec4 fragColor;
+    ${PBR_COMMON_GLSL}
+
+    // 2D 线段 SDF
+    float sdSegment(vec2 p, vec2 a, vec2 b) {
+      vec2 pa = p - a, ba = b - a;
+      float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+      return length(pa - ba * h);
+    }
+
+    // 2D 矩形 SDF
+    float sdBox(vec2 p, vec2 b) {
+      vec2 d = abs(p) - b;
+      return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+    }
+
+    // 7 段数字 SDF（输入在数字局部空间 p ∈ [-1, 1] x [-1.8, 1.8]）
+    float sdDigit(vec2 p, int n) {
+      // 7段掩码 bit0=a(顶) b(右上) c(右下) d(底) e(左下) f(左上) g(中)
+      int mask = 0;
+      if (n == 0) mask = 63;
+      else if (n == 1) mask = 6;
+      else if (n == 2) mask = 91;
+      else if (n == 3) mask = 79;
+      else if (n == 4) mask = 102;
+      else if (n == 5) mask = 109;
+      else if (n == 6) mask = 125;
+      else if (n == 7) mask = 7;
+      else if (n == 8) mask = 127;
+      else if (n == 9) mask = 111;
+
+      float d = 1e5;
+      float w = 0.72, h = 1.45, pad = 0.14;
+      if ((mask & 1)  != 0) d = min(d, sdSegment(p, vec2(-w + pad,  h), vec2(w - pad,  h)));
+      if ((mask & 2)  != 0) d = min(d, sdSegment(p, vec2( w,  h - pad), vec2(w,  pad)));
+      if ((mask & 4)  != 0) d = min(d, sdSegment(p, vec2( w, -pad), vec2(w, -h + pad)));
+      if ((mask & 8)  != 0) d = min(d, sdSegment(p, vec2(-w + pad, -h), vec2(w - pad, -h)));
+      if ((mask & 16) != 0) d = min(d, sdSegment(p, vec2(-w, -pad), vec2(-w, -h + pad)));
+      if ((mask & 32) != 0) d = min(d, sdSegment(p, vec2(-w,  h - pad), vec2(-w,  pad)));
+      if ((mask & 64) != 0) d = min(d, sdSegment(p, vec2(-w + pad, 0.0), vec2(w - pad, 0.0)));
+      return d - 0.19;
+    }
+
+    // 闪电图标 SDF
+    float sdBolt(vec2 p) {
+      float d1 = sdSegment(p, vec2( 0.22,  0.95), vec2(-0.34,  0.04));
+      float d2 = sdSegment(p, vec2(-0.34,  0.04), vec2( 0.24,  0.04));
+      float d3 = sdSegment(p, vec2( 0.24,  0.04), vec2(-0.26, -0.95));
+      return min(min(d1, d2), d3) - 0.18;
+    }
+
+    // 评估单个逻辑坐标点 q（范围 [0, 72] x [0, 40]，左下为原点）是否被 SDF 点亮
+    float evalScreenSDF(vec2 q) {
+      float lit = 0.0;
+
+      // 1) 左侧：两位剩余相纸张数大数字（如 08 .. 00）
+      int tens = uFilmCount / 10;
+      int ones = uFilmCount - tens * 10;
+      bool emptyBlink = (uFilmCount == 0 && fract(uTime * 1.4) < 0.45);
+
+      if (!emptyBlink) {
+        // 十位数字中心 (10.5, 24.5)
+        float dT = sdDigit((q - vec2(10.5, 24.5)) / 5.4, tens);
+        // 个位数字中心 (23.0, 24.5)
+        float dO = sdDigit((q - vec2(23.0, 24.5)) / 5.4, ones);
+        lit = max(lit, step(min(dT, dO), 0.06));
+      }
+
+      // 张数为 0 时在数字下方闪烁“相纸盒更换提示条/箭头图标”
+      if (uFilmCount == 0) {
+        float blink = step(0.35, fract(uTime * 1.6));
+        // 简约空盒与向上装入箭头 SDF
+        vec2 bp = q - vec2(16.8, 12.2);
+        float frame = abs(sdBox(bp, vec2(10.5, 2.2))) - 0.55;
+        float arrow1 = sdSegment(bp, vec2(-3.0, -0.2), vec2(0.0, 1.3)) - 0.5;
+        float arrow2 = sdSegment(bp, vec2( 3.0, -0.2), vec2(0.0, 1.3)) - 0.5;
+        float icon = min(frame, min(arrow1, arrow2));
+        lit = max(lit, step(icon, 0.0) * blink);
+      } else {
+        // 正常状态：8 个微型剩余张数点阵小点
+        for (int i = 0; i < 8; i++) {
+          vec2 dp = vec2(6.5 + float(i) * 2.9, 12.4);
+          float dDot = length(q - dp) - 0.85;
+          float filled = i < uFilmCount ? 1.0 : 0.20;
+          lit = max(lit, step(dDot, 0.0) * filled);
+        }
+      }
+
+      // 竖向极细分割点线 (x = 32.5)
+      if (abs(q.x - 32.5) < 0.55 && q.y > 10.0 && q.y < 36.0 && mod(floor(q.y), 2.0) < 0.5) {
+        lit = max(lit, 0.35);
+      }
+
+      // 2) 右上角：4 格电量图标（中心约 x=58, y=31.5）
+      vec2 batP = q - vec2(57.5, 31.5);
+      float batFrame = abs(sdBox(batP, vec2(8.8, 3.6))) - 0.55;
+      float batTip = sdBox(batP - vec2(9.6, 0.0), vec2(0.8, 1.7));
+      lit = max(lit, step(min(batFrame, batTip), 0.0) * 0.92);
+      // 4 格实心电量
+      for (int b = 0; b < 4; b++) {
+        float bx = -5.4 + float(b) * 3.6;
+        float cell = sdBox(batP - vec2(bx, 0.0), vec2(1.15, 2.0));
+        lit = max(lit, step(cell, 0.0));
+      }
+
+      // 右上左侧小圆点状态指示（仓门打开时闪烁）
+      if (uDoorOpen > 0.15) {
+        float doorDot = length(q - vec2(40.5, 31.5)) - 2.2;
+        lit = max(lit, step(doorDot, 0.0) * step(0.4, fract(uTime * 2.5)));
+      }
+
+      // 3) 右侧中部：闪光灯闪电图标 + 充电进度条 (y ≈ 20.5)
+      float boltD = sdBolt((q - vec2(39.0, 20.5)) / 4.2);
+      float boltBlink = (uFlashReady == 1) ? 1.0 : (0.35 + 0.65 * step(0.45, fract(uTime * 3.2)));
+      lit = max(lit, step(boltD, 0.05) * boltBlink);
+
+      // 充电条外框 (x: 45..67, y: 18..23)
+      vec2 barP = q - vec2(56.0, 20.5);
+      float barFrame = abs(sdBox(barP, vec2(11.0, 2.6))) - 0.48;
+      lit = max(lit, step(barFrame, 0.0) * 0.85);
+      // 充电条填充进度
+      float fillW = clamp(uFlashCharge, 0.0, 1.0) * 19.2;
+      if (fillW > 0.5) {
+        float fillD = sdBox(q - vec2(46.4 + fillW * 0.5, 20.5), vec2(fillW * 0.5, 1.35));
+        lit = max(lit, step(fillD, 0.0));
+      }
+
+      // 4) 底部：曝光档位指示器 (-2, -1, 0, +1, +2) (y ≈ 5.5)
+      // 横向基准导轨
+      float rail = sdBox(q - vec2(36.0, 5.5), vec2(27.0, 0.45));
+      lit = max(lit, step(rail, 0.0) * 0.35);
+      // 负号 (-) 在左，正号 (+) 在右
+      float minusD = sdBox(q - vec2(5.5, 5.5), vec2(1.8, 0.45));
+      float plusH = sdBox(q - vec2(66.5, 5.5), vec2(1.8, 0.45));
+      float plusV = sdBox(q - vec2(66.5, 5.5), vec2(0.45, 1.8));
+      lit = max(lit, step(min(minusD, min(plusH, plusV)), 0.0) * 0.85);
+
+      // 5 个曝光刻度块
+      for (int e = -2; e <= 2; e++) {
+        float ex = 36.0 + float(e) * 10.5;
+        bool isCur = (e == uExpStep);
+        float dTick = sdBox(q - vec2(ex, 5.5), isCur ? vec2(3.6, 2.2) : vec2(1.1, 1.4));
+        lit = max(lit, step(dTick, 0.0) * (isCur ? 1.0 : 0.42));
+      }
+
+      return clamp(lit, 0.0, 1.0);
+    }
+
+    void main() {
+      vec3 N = normalize(vWorldNorm);
+      vec3 V = normalize(uCamPos - vWorldPos);
+
+      // 虚拟点阵网格 72 x 40
+      vec2 gridRes = vec2(72.0, 40.0);
+      vec2 g = vUV * gridRes;
+      vec2 cell = floor(g) + 0.5;
+      vec2 loc = fract(g) - 0.5;
+
+      // 单个发光像素点圆角微遮罩（产生精致的像素格栅间隙）
+      float pxDist = length(max(abs(loc) - vec2(0.22), 0.0)) - 0.14;
+      float pixelMask = 1.0 - smoothstep(-0.04, 0.06, pxDist);
+
+      // 主像素点亮值
+      float val = evalScreenSDF(cell) * uPower;
+
+      // 轻微邻域像素辉光（采样周围 4 格）
+      float glow = 0.0;
+      glow += evalScreenSDF(cell + vec2( 1.0,  0.0));
+      glow += evalScreenSDF(cell + vec2(-1.0,  0.0));
+      glow += evalScreenSDF(cell + vec2( 0.0,  1.0));
+      glow += evalScreenSDF(cell + vec2( 0.0, -1.0));
+      glow = glow * 0.25 * uPower;
+
+      // 深邃黑橄榄单色 OLED 基板 + 极暗熄灭像素点纹
+      vec3 bgCol = vec3(0.022, 0.028, 0.026) + vec3(0.012, 0.016, 0.014) * pixelMask;
+      // 经典 TE / Dieter Rams 清爽冷暖白微绿单色点阵发光色
+      vec3 ledCol = vec3(0.86, 0.98, 0.90);
+      // 0 张警示时带一点微琥珀红调提示
+      if (uFilmCount == 0 && cell.x < 31.0) {
+        ledCol = mix(ledCol, vec3(1.0, 0.46, 0.22), 0.82);
+      }
+
+      vec3 screenEmit = bgCol + ledCol * (val * pixelMask * 1.45 + glow * 0.22);
+
+      // 外层防眩光保护玻璃反射
+      float NoV = max(dot(N, V), 0.001);
+      float fres = pow(1.0 - NoV, 3.8);
+      vec3 R = reflect(-V, N);
+      vec3 glassRef = sampleStudioEnv(R, 0.07) * (0.045 + 0.24 * fres);
+
+      // 屏幕四周极柔和暗角
+      vec2 edge = abs(vUV - 0.5) * 2.0;
+      float vig = 1.0 - smoothstep(0.82, 1.02, max(edge.x, edge.y)) * 0.35;
+
+      vec3 color = (screenEmit + glassRef) * vig;
+      color = acesToneMap(color);
+      color = pow(color, vec3(1.0 / 2.2));
+      fragColor = vec4(color, 1.0);
+    }
+  `;
+
+  // 6.3 拍立得相纸与程序化风景 + 10 秒显影着色器
+  const PHOTO_VS = `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec3 aPos;
+    layout(location = 1) in vec3 aNorm;
+    layout(location = 2) in vec2 aUV;
+
+    uniform mat4 uProjView;
+    uniform mat4 uModel;
+    uniform mat3 uNormalMat;
+    uniform float uBend; // 出片瞬间轻微自然弧度弯曲
+
+    out vec3 vWorldPos;
+    out vec3 vWorldNorm;
+    out vec2 vUV;
+
+    void main() {
+      vec3 p = aPos;
+      vec3 n = aNorm;
+      // 当 uBend > 0 时沿 Z 方向轻微下弯
+      if (uBend > 0.0001) {
+        float t = clamp((p.z + 0.39) / 0.78, 0.0, 1.0);
+        p.y -= uBend * t * t * 0.11;
+        n = normalize(n + vec3(0.0, 0.0, uBend * t * 0.25));
+      }
+      vec4 wp = uModel * vec4(p, 1.0);
+      vWorldPos = wp.xyz;
+      vWorldNorm = normalize(uNormalMat * n);
+      vUV = aUV;
+      gl_Position = uProjView * wp;
+    }
+  `;
+
+  const PHOTO_FS = `#version 300 es
+    precision highp float;
+    in vec3 vWorldPos;
+    in vec3 vWorldNorm;
+    in vec2 vUV;
+
+    uniform vec3 uCamPos;
+    uniform float uSeed;
+    uniform int uTheme;        // 0..4 五种风格风景
+    uniform float uDevelop;    // 0..1 (10秒显影进度)
+    uniform float uExposure;   // -2..+2 曝光档位
+    uniform float uFlash;
+    uniform vec3 uFlashWorldPos;
+    uniform float uHoverBoost;
+
+    out vec4 fragColor;
+    ${PBR_COMMON_GLSL}
+
+    float hash21(vec2 p) {
+      p = fract(p * vec2(234.34, 435.345));
+      p += dot(p, p + 34.23);
+      return fract(p.x * p.y);
+    }
+
+    float vnoise(vec2 p) {
+      vec2 i = floor(p), f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash21(i), hash21(i + vec2(1, 0)), f.x),
+        mix(hash21(i + vec2(0, 1)), hash21(i + vec2(1, 1)), f.x),
+        f.y
+      );
+    }
+
+    float fbm(vec2 p) {
+      float v = 0.0, a = 0.5;
+      mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+      for (int i = 0; i < 4; i++) {
+        v += a * vnoise(p);
+        p = rot * p * 2.04 + vec2(1.7, 9.2);
+        a *= 0.5;
+      }
+      return v;
+    }
+
+    // 5 种程序化高美感摄影主题（p ∈ [0,1]^2）
+    vec3 renderPhotoScene(vec2 p, float seed, int theme) {
+      float r1 = fract(sin(seed * 12.9898) * 43758.5453);
+      float r2 = fract(sin(seed * 78.2330) * 24634.6345);
+      float r3 = fract(sin(seed * 37.7190) * 65123.1234);
+      vec3 col = vec3(0.0);
+
+      if (theme == 0) {
+        // 主题 0：海岸日落与波光海面
+        float hor = 0.36 + r1 * 0.10;
+        vec2 sunPos = vec2(0.24 + r2 * 0.52, hor + 0.07 + r3 * 0.16);
+        vec3 skyTop = mix(vec3(0.14, 0.24, 0.44), vec3(0.26, 0.19, 0.38), r1);
+        vec3 skyMid = mix(vec3(0.86, 0.42, 0.32), vec3(0.92, 0.54, 0.28), r2);
+        vec3 skyLow = vec3(0.98, 0.78, 0.46);
+
+        float sy = clamp((p.y - hor) / (1.0 - hor), 0.0, 1.0);
+        vec3 sky = mix(skyLow, mix(skyMid, skyTop, smoothstep(0.18, 0.92, sy)), smoothstep(0.0, 0.42, sy));
+        // 太阳本体与柔和大气辉光
+        float sd = length((p - sunPos) * vec2(1.0, 1.0));
+        sky += vec3(1.0, 0.72, 0.38) * exp(-sd * 4.5) * 0.65;
+        sky = mix(sky, vec3(1.0, 0.95, 0.82), smoothstep(0.085, 0.055, sd));
+        // 柔和云层
+        float c = fbm(vec2(p.x * 3.8 + seed * 3.1, p.y * 7.5 + r2 * 4.0));
+        float cloudMask = smoothstep(0.48, 0.78, c) * smoothstep(0.05, 0.28, sy) * (1.0 - smoothstep(0.75, 1.0, sy));
+        vec3 cloudCol = mix(vec3(0.32, 0.24, 0.34), vec3(0.99, 0.68, 0.44), exp(-sd * 2.2));
+        sky = mix(sky, cloudCol, cloudMask * 0.65);
+
+        if (p.y >= hor) {
+          col = sky;
+          // 远方海岬剪影
+          float cape = hor + (0.04 + 0.06 * fbm(vec2(p.x * 5.0 + seed, 1.2))) * smoothstep(0.55, 0.98, abs(p.x - (1.0 - sunPos.x)));
+          if (p.y < cape) col = mix(vec3(0.12, 0.11, 0.16), skyLow, 0.18);
+        } else {
+          // 海面反射与波光
+          float depth = clamp((hor - p.y) / hor, 0.0, 1.0);
+          float wave = sin(p.y * 140.0 / (0.12 + depth) + fbm(vec2(p.x * 14.0, p.y * 28.0 + seed)) * 5.5);
+          vec3 sea = mix(vec3(0.45, 0.30, 0.36), vec3(0.08, 0.15, 0.24), smoothstep(0.0, 0.85, depth));
+          float glintX = abs(p.x - sunPos.x) / (0.04 + depth * 0.26);
+          float sparkle = exp(-glintX * glintX * 2.4) * smoothstep(-0.15, 0.85, wave);
+          sea += vec3(1.0, 0.76, 0.42) * sparkle * (0.95 - depth * 0.45);
+          col = sea;
+        }
+      } else if (theme == 1) {
+        // 主题 1：雾色群山与晨光
+        vec3 skyTop = mix(vec3(0.28, 0.45, 0.62), vec3(0.42, 0.46, 0.64), r1);
+        vec3 skyBot = mix(vec3(0.95, 0.83, 0.72), vec3(0.88, 0.90, 0.86), r2);
+        col = mix(skyBot, skyTop, smoothstep(0.15, 0.95, p.y));
+
+        vec2 sunPos = vec2(0.28 + r3 * 0.44, 0.68 + r1 * 0.16);
+        float sd = length(p - sunPos);
+        col += vec3(1.0, 0.92, 0.76) * exp(-sd * 5.2) * 0.45;
+        col = mix(col, vec3(1.0, 0.97, 0.90), smoothstep(0.068, 0.048, sd));
+
+        // 4 层远近叠山 + 空气透视晨雾
+        for (int i = 0; i < 4; i++) {
+          float fi = float(i);
+          float baseH = 0.54 - fi * 0.11;
+          float freq = 2.4 + fi * 1.1;
+          float h = baseH + (fbm(vec2(p.x * freq + seed * 2.3 + fi * 4.7, fi * 1.9)) - 0.5) * (0.24 - fi * 0.02);
+          if (p.y < h) {
+            vec3 mCol = mix(vec3(0.46, 0.54, 0.62), vec3(0.11, 0.17, 0.22), fi / 3.0);
+            float mist = exp(-(h - p.y) * 9.0) * (0.38 - fi * 0.06);
+            col = mix(mCol, skyBot, clamp(mist, 0.0, 0.65));
+          }
+        }
+      } else if (theme == 2) {
+        // 主题 2：极简现代建筑几何光影（Dieter Rams / 极简几何风景）
+        vec3 sky = mix(vec3(0.76, 0.85, 0.90), vec3(0.24, 0.49, 0.72), smoothstep(0.2, 0.95, p.y));
+        col = sky;
+
+        // 建筑暖墙色调随种子变化（陶土橙 / 暖砂白 / 橄榄灰）
+        vec3 wallLit = mix(vec3(0.93, 0.87, 0.77), vec3(0.89, 0.55, 0.38), r1);
+        vec3 wallShd = wallLit * vec3(0.56, 0.54, 0.60);
+        float splitX = 0.42 + r2 * 0.22;
+
+        // 主体立体建筑墙面
+        if (p.y < 0.72 && p.x < splitX) {
+          col = wallLit;
+          // 建筑拱门暗影
+          vec2 ap = p - vec2(splitX * 0.5, 0.25);
+          float arch = max(abs(ap.x) - 0.11, ap.y - 0.16);
+          if (ap.y > 0.16) arch = length(ap - vec2(0.0, 0.16)) - 0.11;
+          if (arch < 0.0) {
+            col = mix(vec3(0.14, 0.18, 0.24), wallShd, smoothstep(-0.08, 0.06, ap.x + 0.05));
+          }
+        }
+        // 右侧阶梯建筑或投影面
+        float stepH = 0.24 + floor((p.x - splitX) * 7.5 + 1.0) * 0.085;
+        if (p.x >= splitX && p.y < min(stepH, 0.66)) {
+          col = wallShd;
+        }
+        // 前景冷静水池/地面分割
+        if (p.y < 0.22) {
+          float pool = smoothstep(0.0, 0.22, p.y);
+          vec3 ground = mix(vec3(0.18, 0.40, 0.48), vec3(0.32, 0.56, 0.62), pool);
+          float diagShadow = smoothstep(-0.01, 0.01, (p.x - splitX + 0.15) - p.y * 0.9);
+          col = mix(ground * 0.62, ground, diagShadow);
+        }
+        // 标志性几何太阳圆
+        float sunD = length(p - vec2(0.76 - r3 * 0.12, 0.80));
+        col = mix(col, vec3(0.96, 0.39, 0.20), smoothstep(0.065, 0.058, sunD));
+      } else if (theme == 3) {
+        // 主题 3：黄昏海湾与孤寂灯塔
+        float hor = 0.34;
+        vec3 sky = mix(vec3(0.95, 0.62, 0.46), vec3(0.18, 0.20, 0.38), smoothstep(hor, 0.96, p.y));
+        float cloud = fbm(vec2(p.x * 4.5 + seed * 5.0, p.y * 8.0));
+        sky = mix(sky, vec3(0.98, 0.76, 0.58), smoothstep(0.55, 0.82, cloud) * 0.38 * smoothstep(hor, 0.7, p.y));
+        col = sky;
+
+        // 礁石与灯塔剪影
+        float lx = 0.34 + r1 * 0.34;
+        float rockH = hor + 0.07 * exp(-pow((p.x - lx) * 4.5, 2.0));
+        if (p.y < hor) {
+          float d = (hor - p.y) / hor;
+          vec3 water = mix(vec3(0.58, 0.40, 0.42), vec3(0.10, 0.14, 0.25), smoothstep(0.0, 0.85, d));
+          float refGlow = exp(-abs(p.x - lx) * 10.0) * (0.5 + 0.5 * sin(p.y * 160.0 + seed * 10.0));
+          water += vec3(1.0, 0.88, 0.58) * refGlow * 0.55;
+          col = water;
+        }
+        if (p.y < rockH && p.y >= hor - 0.015) {
+          col = vec3(0.09, 0.10, 0.14);
+        }
+        // 灯塔塔身
+        float towerTop = rockH + 0.28;
+        float halfW = mix(0.032, 0.017, clamp((p.y - rockH) / 0.28, 0.0, 1.0));
+        if (p.y >= rockH && p.y <= towerTop && abs(p.x - lx) < halfW) {
+          float stripe = step(0.5, fract((p.y - rockH) * 14.0));
+          col = mix(vec3(0.84, 0.82, 0.78), vec3(0.78, 0.26, 0.18), stripe) * (p.x > lx ? 0.65 : 1.0);
+        }
+        // 灯塔暖灯光芒
+        vec2 lampPos = vec2(lx, towerTop + 0.015);
+        float ld = length(p - lampPos);
+        col += vec3(1.0, 0.90, 0.58) * exp(-ld * 14.0) * 1.1;
+        col = mix(col, vec3(1.0, 0.98, 0.88), smoothstep(0.022, 0.010, ld));
+      } else {
+        // 主题 4：黄金沙丘与清澈暮空
+        vec3 sky = mix(vec3(0.95, 0.77, 0.62), vec3(0.18, 0.36, 0.58), smoothstep(0.32, 0.95, p.y));
+        col = sky;
+        // 弯月
+        vec2 mPos = vec2(0.25 + r2 * 0.5, 0.76 + r1 * 0.1);
+        float m1 = smoothstep(0.052, 0.044, length(p - mPos));
+        float m2 = smoothstep(0.048, 0.040, length(p - (mPos + vec2(0.022, 0.012))));
+        col = mix(col, vec3(0.99, 0.96, 0.88), clamp(m1 - m2, 0.0, 1.0));
+
+        // 远景沙丘
+        float d1 = 0.44 + 0.08 * sin(p.x * 4.2 + seed * 3.0) + 0.03 * cos(p.x * 9.0 + r1 * 5.0);
+        if (p.y < d1) {
+          float lit = smoothstep(-0.08, 0.12, cos(p.x * 4.2 + seed * 3.0));
+          col = mix(vec3(0.58, 0.34, 0.24), vec3(0.92, 0.68, 0.42), lit);
+        }
+        // 前景清晰脊线沙丘
+        float ridge = 0.34 + 0.11 * sin(p.x * 3.4 - seed * 2.1 + 1.2);
+        if (p.y < ridge) {
+          float slope = cos(p.x * 3.4 - seed * 2.1 + 1.2);
+          float shad = smoothstep(-0.1, 0.12, slope + (ridge - p.y) * 0.9);
+          vec3 sandLit = vec3(0.94, 0.71, 0.44);
+          vec3 sandShd = vec3(0.42, 0.22, 0.17);
+          float ripple = sin(p.y * 120.0 + p.x * 16.0) * 0.025;
+          col = mix(sandShd, sandLit, shad) + ripple;
+        }
+      }
+      return clamp(col, 0.0, 1.0);
+    }
+
+    void main() {
+      vec3 N = normalize(vWorldNorm);
+      vec3 V = normalize(uCamPos - vWorldPos);
+
+      // 背面深灰黑相纸背板
+      if (vUV.x < 0.0) {
+        vec3 backCol = vec3(0.11, 0.115, 0.12);
+        vec3 Lo = evalDirectLight(N, V, normalize(vec3(-0.35, 0.85, 0.5)), vec3(1.5), backCol, 0.0, 0.65);
+        vec3 col = backCol * 0.38 + Lo;
+        fragColor = vec4(pow(acesToneMap(col), vec3(1.0 / 2.2)), 1.0);
+        return;
+      }
+
+      // 经典拍立得宽白边框坐标：左0.065 右0.935 上0.945 下0.215（宽下白边！）
+      float inX = step(0.065, vUV.x) * step(vUV.x, 0.935);
+      float inY = step(0.215, vUV.y) * step(vUV.y, 0.945);
+      float inPic = inX * inY;
+
+      vec3 albedo;
+      float rough;
+
+      if (inPic > 0.5) {
+        // 画面区 UV [0, 1]
+        vec2 picUV = vec2((vUV.x - 0.065) / 0.870, (vUV.y - 0.215) / 0.730);
+        vec3 raw = renderPhotoScene(picUV, uSeed, uTheme);
+
+        // 曝光旋钮档位真实影响明暗与对比（-2 明显暗，+2 明亮过曝感）
+        float evMul = pow(2.0, uExposure * 0.52);
+        vec3 exposed = raw * evMul;
+        // 过曝高光柔和压肩，欠曝暗部保留微弱胶片层次
+        exposed = exposed / (1.0 + max(exposed - 0.75, 0.0) * 0.55);
+        exposed = clamp(exposed, 0.0, 1.0);
+
+        // 拍立得复古色彩曲线（色彩鲜润通透、暖高光、微青阴影、细腻颗粒、柔和暗角）
+        float luma = dot(exposed, vec3(0.299, 0.587, 0.114));
+        vec3 satPic = mix(vec3(luma), exposed, 1.24);
+        vec3 graded = mix(
+          satPic * vec3(0.90, 0.96, 1.04) + vec3(0.008, 0.015, 0.022),
+          satPic * vec3(1.04, 1.00, 0.93),
+          smoothstep(0.15, 0.85, luma)
+        );
+        float grain = (hash21(floor(picUV * 260.0) + uSeed) - 0.5) * 0.04;
+        float vig = 1.0 - smoothstep(0.45, 0.88, length(picUV - 0.5)) * 0.22;
+        vec3 finalPic = clamp((graded + grain) * vig, 0.0, 1.0);
+
+        // ====== 10 秒真实拍立得显影化学过程 ======
+        float t = clamp(uDevelop, 0.0, 1.0);
+        // 化学流动微不均匀性，让画面如药膜一样自然涌现
+        float chemCloud = fbm(picUV * 3.5 + vec2(uSeed * 2.1, -uSeed * 1.4));
+        float localT = clamp(t * 1.18 - chemCloud * 0.18, 0.0, 1.0);
+
+        // 初始未显影：深灰蓝化学药膜底色
+        vec3 chemBase = vec3(0.11, 0.17, 0.22) + (chemCloud - 0.5) * 0.045;
+
+        // 第一阶段 (0.0 -> 0.45)：先浮出低饱和单色轮廓隐影
+        float contourStage = smoothstep(0.05, 0.48, localT);
+        float fLuma = dot(finalPic, vec3(0.299, 0.587, 0.114));
+        vec3 ghostTone = mix(vec3(0.08, 0.13, 0.18), vec3(0.46, 0.56, 0.60), smoothstep(0.08, 0.92, fLuma));
+        vec3 stage1 = mix(chemBase, ghostTone, contourStage);
+
+        // 第二阶段 (0.36 -> 0.88)：色彩分通道缓慢渗透（青绿先出，暖红随后定色）
+        float satG = smoothstep(0.32, 0.82, localT);
+        float satB = smoothstep(0.38, 0.86, localT);
+        float satR = smoothstep(0.45, 0.94, localT);
+        vec3 stagedColor = vec3(
+          mix(stage1.r, finalPic.r, satR),
+          mix(stage1.g, finalPic.g, satG),
+          mix(stage1.b, finalPic.b, satB)
+        );
+
+        // 第三阶段 (0.80 -> 1.0)：整体通透定影
+        float lockIn = smoothstep(0.72, 1.0, t);
+        albedo = mix(stagedColor, finalPic, lockIn);
+
+        // 相面边缘微微压痕暗线
+        float borderLine = min(min(picUV.x, 1.0 - picUV.x), min(picUV.y, 1.0 - picUV.y));
+        albedo *= mix(0.74, 1.0, smoothstep(0.0, 0.018, borderLine));
+        rough = 0.13; // 光滑透明药膜涂布反光
+      } else {
+        // 拍立得经典暖白微厚纸框（细微纸纤维肌理）
+        float paperGrain = (vnoise(vUV * 120.0) - 0.5) * 0.018;
+        albedo = vec3(0.955, 0.948, 0.928) + paperGrain;
+        // 画面窗四周极细立体压边投影
+        float distBox = max(
+          max(0.065 - vUV.x, vUV.x - 0.935),
+          max(0.215 - vUV.y, vUV.y - 0.945)
+        );
+        albedo *= mix(0.89, 1.0, smoothstep(0.0, 0.012, distBox));
+        rough = 0.42;
+      }
+
+      albedo += vec3(0.03) * uHoverBoost;
+
+      vec3 Lo = vec3(0.0);
+      float lightScale = inPic > 0.5 ? 0.68 : 0.85;
+      Lo += evalDirectLight(N, V, normalize(vec3(-0.38, 0.85, 0.52)), vec3(1.40, 1.36, 1.30) * lightScale, albedo, 0.0, rough);
+      Lo += evalDirectLight(N, V, normalize(vec3( 0.80, 0.45, 0.42)), vec3(0.65, 0.68, 0.72) * lightScale, albedo, 0.0, rough);
+      if (uFlash > 0.001) {
+        vec3 toF = uFlashWorldPos - vWorldPos;
+        float dist = length(toF);
+        float atten = 1.0 / (0.35 + dist * dist * 0.85);
+        Lo += evalDirectLight(N, V, toF / max(dist, 0.05), vec3(4.5, 4.3, 3.9) * uFlash * atten, albedo, 0.0, rough);
+      }
+
+      float NoV = max(dot(N, V), 0.001);
+      float fres = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
+      vec3 R = reflect(-V, N);
+      vec3 envSpec = sampleStudioEnv(R, rough) * fres * (inPic > 0.5 ? 0.34 : 0.20);
+      vec3 ambient = albedo * sampleStudioEnv(N, 0.92) * (inPic > 0.5 ? 0.42 : 0.52);
+
+      vec3 color = ambient + Lo + envSpec;
+      color = acesToneMap(color);
+      color = pow(color, vec3(1.0 / 2.2));
+      fragColor = vec4(color, 1.0);
+    }
+  `;
+
+  // 6.4 浅色工业设计稿地面与细网格 + 柔和接触阴影着色器
+  const GROUND_VS = `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec3 aPos;
+    uniform mat4 uProjView;
+    out vec3 vWorldPos;
+    void main() {
+      vWorldPos = aPos;
+      gl_Position = uProjView * vec4(aPos, 1.0);
+    }
+  `;
+
+  const GROUND_FS = `#version 300 es
+    precision highp float;
+    in vec3 vWorldPos;
+
+    uniform float uFlash;
+    uniform vec3 uFlashWorldPos;
+    uniform float uDoorOpen;
+    uniform int uPhotoCount;
+    // 每张照片影子数据: xy=世界XZ, z=旋转角, w=抬起高度lift
+    uniform vec4 uPhotoShadows[16];
+
+    out vec4 fragColor;
+
+    float sdRoundBox2D(vec2 p, vec2 b, float r) {
+      vec2 q = abs(p) - b + r;
+      return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    }
+
+    float gridLine(vec2 coord, float stepSize, float thickness) {
+      vec2 p = coord / stepSize;
+      vec2 g = abs(fract(p - 0.5) - 0.5) / max(fwidth(p), vec2(1e-4));
+      float line = min(g.x, g.y);
+      return 1.0 - smoothstep(0.0, thickness, line);
+    }
+
+    void main() {
+      vec2 xz = vWorldPos.xz;
+      float distOrigin = length(xz);
+
+      // 浅暖灰设计稿纸面底色
+      vec3 bgCol = vec3(0.925, 0.933, 0.914);
+      vec3 centerTint = vec3(0.955, 0.958, 0.944);
+      vec3 col = mix(centerTint, bgCol, smoothstep(0.5, 6.2, distOrigin));
+
+      // 主/次设计图纸细网格（使用屏幕空间导数抗锯齿，远距离柔和淡出）
+      float gridFade = 1.0 - smoothstep(2.6, 8.8, distOrigin);
+      float minor = gridLine(xz, 0.25, 1.15);
+      float major = gridLine(xz, 1.00, 1.35);
+      col = mix(col, vec3(0.84, 0.85, 0.82), minor * 0.34 * gridFade);
+      col = mix(col, vec3(0.75, 0.77, 0.73), major * 0.56 * gridFade);
+
+      // 主网格交点微型十字准星
+      vec2 cell = abs(fract(xz + 0.5) - 0.5);
+      float crossMark = (step(cell.x, 0.022) * step(cell.y, 0.005) + step(cell.y, 0.022) * step(cell.x, 0.005));
+      col = mix(col, vec3(0.62, 0.64, 0.60), clamp(crossMark, 0.0, 1.0) * 0.45 * gridFade);
+
+      // 1) 相机机身柔和接触阴影（紧贴底座的深 AO + 偏右后方向的柔光箱投影）
+      float dContact = sdRoundBox2D(xz, vec2(0.57, 0.36), 0.08);
+      float aoTight = 1.0 - smoothstep(-0.04, 0.16, dContact);
+      float dSoft = sdRoundBox2D(xz - vec2(0.11, -0.09), vec2(0.63, 0.43), 0.12);
+      float aoWide = 1.0 - smoothstep(-0.05, 0.52, dSoft);
+
+      // 仓门弹开时的额外小投影
+      float doorShadow = 0.0;
+      if (uDoorOpen > 0.01) {
+        vec2 dp = xz - vec2(0.59 + uDoorOpen * 0.24, -0.11);
+        float dDoor = sdRoundBox2D(dp, vec2(0.20 * uDoorOpen, 0.19), 0.04);
+        doorShadow = (1.0 - smoothstep(-0.02, 0.20, dDoor)) * 0.24 * uDoorOpen;
+      }
+
+      float shadow = clamp(aoTight * 0.42 + aoWide * 0.22 + doorShadow, 0.0, 0.66);
+
+      // 2) 所有落地/拾起照片的动态接触软阴影
+      for (int i = 0; i < 16; i++) {
+        if (i >= uPhotoCount) break;
+        vec4 ps = uPhotoShadows[i];
+        float lift = ps.w;
+        vec2 rel = xz - ps.xy - vec2(0.05, -0.04) * (0.3 + lift * 2.5);
+        float c = cos(-ps.z), s = sin(-ps.z);
+        vec2 rotP = vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
+        float dp = sdRoundBox2D(rotP, vec2(0.32, 0.39), 0.015);
+        float blur = 0.045 + lift * 0.55;
+        float strength = mix(0.28, 0.11, clamp(lift * 3.0, 0.0, 1.0));
+        float sh = (1.0 - smoothstep(-0.01, blur, dp)) * strength;
+        shadow = max(shadow, sh);
+      }
+
+      col *= (1.0 - shadow * vec3(0.96, 0.94, 0.90));
+
+      // 3) 闪光灯瞬间打亮整个前景地面
+      if (uFlash > 0.001) {
+        vec2 toF = xz - uFlashWorldPos.xz;
+        float r2 = dot(toF, toF);
+        float forwardCone = smoothstep(-0.2, 0.9, xz.y - 0.1);
+        float flashLight = (1.0 / (0.65 + r2 * 0.55)) * (0.45 + 0.55 * forwardCone);
+        col += vec3(0.85, 0.82, 0.74) * uFlash * flashLight;
+      }
+
+      // 远景自然融入页面浅色背景
+      float edgeFade = smoothstep(5.5, 11.5, distOrigin);
+      col = mix(col, bgCol, edgeFade);
+
+      fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    }
+  `;
+
+  // =========================================================================
+  // 7. WebGL2 初始化与着色器编译工具
+  // =========================================================================
+  const canvas = document.getElementById('gl');
+  const gl = canvas.getContext('webgl2', {
+    antialias: true,
+    alpha: false,
+    powerPreference: 'high-performance'
+  });
+
+  if (!gl) {
+    document.getElementById('webgl-error').style.display = 'flex';
+    return;
+  }
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh);
+      console.error('Shader compile error:', log);
+      throw new Error(log);
+    }
+    return sh;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog);
+      console.error('Program link error:', log);
+      throw new Error(log);
+    }
+    const uniforms = {};
+    const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) {
+      const info = gl.getActiveUniform(prog, i);
+      const name = info.name.replace(/\[0\]$/, '');
+      uniforms[name] = gl.getUniformLocation(prog, info.name);
+    }
+    return { prog, u: uniforms };
+  }
+
+  const progPBR = createProgram(PBR_VS, PBR_FS);
+  const progScreen = createProgram(SCREEN_VS, SCREEN_FS);
+  const progPhoto = createProgram(PHOTO_VS, PHOTO_FS);
+  const progGround = createProgram(GROUND_VS, GROUND_FS);
+  const silkTex = createSilkscreenTexture(gl);
+
+  // =========================================================================
+  // 8. 构造整台相机的全部程序化 3D 网格部件
+  // =========================================================================
+  function createSceneMeshes() {
+    const meshes = {};
+
+    // 1) 主机身（前低后高圆角楔形）
+    meshes.body = buildRoundedWedge(BODY.hx, BODY.hz, BODY.yBottom, BODY.yBack, BODY.yFront, BODY.radius, 28).upload(gl);
+
+    // 2) 底部哑光深灰橡胶防滑脚条
+    const feetMB = new MeshBuilder();
+    const fFront = buildRoundedBox(0.92, 0.026, 0.08, 0.012, 6);
+    const fBack = buildRoundedBox(0.92, 0.026, 0.08, 0.012, 6);
+    feetMB.merge(fFront, M4.translate(0, 0.014, 0.22));
+    feetMB.merge(fBack, M4.translate(0, 0.014, -0.22));
+    meshes.feet = feetMB.upload(gl);
+
+    // 3) 正面静态深灰工程结构件：镜头固定座、闪光灯框、取景器框、测光孔内框、出片口防光唇、背面屏幕边框、背面目镜框
+    const darkTrimMB = new MeshBuilder();
+    // 镜头底座外阶梯（固定在正面）
+    const lensBaseProfile = [
+      [0.252, -0.02], [0.252, 0.032], [0.238, 0.048], [0.214, 0.048], [0.214, -0.01]
+    ];
+    darkTrimMB.merge(buildLatheZ(lensBaseProfile, 64), M4.translate(LENS_CENTER[0], LENS_CENTER[1], LENS_CENTER[2]));
+
+    // 闪光灯外框
+    darkTrimMB.merge(
+      buildFrameZ(0.295, 0.165, 0.260, 0.132, 0.024, 0.005),
+      M4.translate(FLASH_CENTER[0], FLASH_CENTER[1], FLASH_CENTER[2] + 0.002)
+    );
+    // 取景器正面外框 + 深邃内暗腔
+    darkTrimMB.merge(
+      buildFrameZ(0.155, 0.155, 0.122, 0.122, 0.024, 0.005),
+      M4.translate(VF_CENTER[0], VF_CENTER[1], VF_CENTER[2] + 0.002)
+    );
+    darkTrimMB.merge(
+      buildRoundedBox(0.122, 0.122, 0.012, 0.002, 2),
+      M4.translate(VF_CENTER[0], VF_CENTER[1], VF_CENTER[2] - 0.002)
+    );
+    // 测光孔内黑腔
+    darkTrimMB.merge(
+      buildLatheZ([[0.024, -0.002], [0.024, 0.006], [0.0, 0.006]], 28),
+      M4.translate(METER_CENTER[0], METER_CENTER[1], METER_CENTER[2] - 0.001)
+    );
+    // 正面底部出片口防光护唇与暗缝
+    darkTrimMB.merge(
+      buildFrameZ(0.79, 0.056, 0.70, 0.024, 0.028, 0.006),
+      M4.translate(SLOT_CENTER[0], SLOT_CENTER[1], SLOT_CENTER[2] + 0.004)
+    );
+    darkTrimMB.merge(
+      buildRoundedBox(0.70, 0.024, 0.014, 0.002, 2),
+      M4.translate(SLOT_CENTER[0], SLOT_CENTER[1], SLOT_CENTER[2] - 0.002)
+    );
+
+    // 背面点阵屏微凸深黑边框
+    darkTrimMB.merge(
+      buildFrameZ(SCREEN_W + 0.044, SCREEN_H + 0.044, SCREEN_W, SCREEN_H, 0.022, 0.006),
+      M4.translate(SCREEN_CENTER[0], SCREEN_CENTER[1], SCREEN_CENTER[2] - 0.003)
+    );
+    // 背面取景器目镜框 + 内暗腔
+    darkTrimMB.merge(
+      buildFrameZ(0.15, 0.15, 0.112, 0.112, 0.032, 0.006),
+      M4.translate(VF_CENTER[0], VF_CENTER[1], -BODY.hz - 0.006)
+    );
+    darkTrimMB.merge(
+      buildRoundedBox(0.112, 0.112, 0.012, 0.002, 2),
+      M4.translate(VF_CENTER[0], VF_CENTER[1], -BODY.hz + 0.002)
+    );
+
+    // 右侧面电源键微凹护框
+    darkTrimMB.merge(
+      buildLatheY([[0.048, -0.01], [0.048, 0.014], [0.040, 0.018], [0.038, -0.01]], 36),
+      M4.mul(M4.translate(POWER_POS[0], POWER_POS[1], POWER_POS[2]), M4.rotZ(-Math.PI * 0.5))
+    );
+    meshes.darkTrim = darkTrimMB.upload(gl);
+
+    // 4) 静态拉丝银金属装饰件（测光孔细圈、快门键金属护环、镜座装饰圈、闪光灯内部反光碗）
+    const metalTrimMB = new MeshBuilder();
+    // 测光孔外拉丝金属圈
+    metalTrimMB.merge(
+      buildLatheZ([[0.034, -0.006], [0.034, 0.012], [0.024, 0.014], [0.024, -0.004]], 32),
+      M4.translate(METER_CENTER[0], METER_CENTER[1], METER_CENTER[2])
+    );
+    // 镜座内镶细铝装饰圈
+    metalTrimMB.merge(
+      buildLatheZ([[0.214, 0.036], [0.214, 0.052], [0.204, 0.052], [0.204, 0.036]], 64),
+      M4.translate(LENS_CENTER[0], LENS_CENTER[1], LENS_CENTER[2])
+    );
+    // 顶部快门键拉丝金属护圈（紧贴斜面）
+    const shutterBaseMat = M4.mul(M4.translate(SHUTTER_POS[0], SHUTTER_POS[1], SHUTTER_POS[2]), M4.rotX(TOP_SLOPE_ANGLE));
+    metalTrimMB.merge(
+      buildLatheY([[0.092, -0.025], [0.092, 0.014], [0.084, 0.020], [0.075, 0.020], [0.075, -0.015]], 48),
+      shutterBaseMat
+    );
+    // 闪光灯内部银色反光碗
+    metalTrimMB.merge(
+      buildRoundedBox(0.256, 0.128, 0.012, 0.004, 4),
+      M4.translate(FLASH_CENTER[0], FLASH_CENTER[1], FLASH_CENTER[2] - 0.001)
+    );
+    meshes.metalTrim = metalTrimMB.upload(gl);
+
+    // 5) 闪光灯内部氙气灯管（独立以便闪光爆亮）
+    const tubeMB = buildLatheY([[0.012, -0.095], [0.012, 0.095]], 20);
+    const tubeWrap = new MeshBuilder();
+    tubeWrap.merge(tubeMB, M4.mul(M4.translate(FLASH_CENTER[0], FLASH_CENTER[1], FLASH_CENTER[2] + 0.008), M4.rotZ(Math.PI * 0.5)));
+    meshes.flashTube = tubeWrap.upload(gl);
+
+    // 6) 半透明菲涅尔闪光灯窗（独立半透明绘制）
+    const flashWinMB = buildPlaneZ(0.264, 0.134, 2, 2);
+    const flashWinWrap = new MeshBuilder();
+    flashWinWrap.merge(flashWinMB, M4.translate(FLASH_CENTER[0], FLASH_CENTER[1], FLASH_CENTER[2] + 0.015));
+    meshes.flashWindow = flashWinWrap.upload(gl);
+
+    // 7) 静置光学玻璃片（取景器前后玻璃 + 测光孔微凸透镜）
+    const smallGlassMB = new MeshBuilder();
+    smallGlassMB.merge(buildPlaneZ(0.124, 0.124, 2, 2), M4.translate(VF_CENTER[0], VF_CENTER[1], VF_CENTER[2] + 0.011));
+    smallGlassMB.merge(
+      buildPlaneZ(0.112, 0.112, 2, 2),
+      M4.mul(M4.translate(VF_CENTER[0], VF_CENTER[1], -BODY.hz - 0.015), M4.rotY(Math.PI))
+    );
+    smallGlassMB.merge(buildLensDome(0.023, 0.008, 8, 24), M4.translate(METER_CENTER[0], METER_CENTER[1], METER_CENTER[2] + 0.009));
+    meshes.smallGlass = smallGlassMB.upload(gl);
+
+    // 8) 一级伸缩镜筒（哑光深黑对焦环 + 拉丝铝中环）
+    const barrel1Dark = buildLatheZ([
+      [0.200, -0.14], [0.200, 0.098], [0.192, 0.106], [0.168, 0.106], [0.168, -0.12]
+    ], 72, 0.0022, 64);
+    meshes.lensBarrel1Dark = barrel1Dark.upload(gl);
+
+    const barrel1Metal = buildLatheZ([
+      [0.203, 0.014], [0.203, 0.036], [0.200, 0.038], [0.200, 0.012]
+    ], 64);
+    meshes.lensBarrel1Metal = barrel1Metal.upload(gl);
+
+    // 9) 二级伸缩镜筒（同心圆台阶 + 深黑光学消光内阶梯 + 拉丝前装饰圈）
+    const barrel2Dark = buildLatheZ([
+      [0.165, -0.15],
+      [0.165, 0.108],
+      [0.154, 0.118],
+      [0.132, 0.118],
+      [0.126, 0.108], // 第一消光台阶
+      [0.116, 0.108],
+      [0.116, 0.088], // 玻璃卡槽
+      [0.100, 0.084],
+      [0.092, 0.068], // 第二消光台阶
+      [0.076, 0.064],
+      [0.068, 0.044], // 光圈环收口
+      [0.042, 0.040],
+      [0.042, 0.020],
+      [0.0,   0.020]  // 镜头深腔黑底
+    ], 64);
+    meshes.lensBarrel2Dark = barrel2Dark.upload(gl);
+
+    const barrel2Metal = buildLatheZ([
+      [0.156, 0.113], [0.152, 0.120], [0.134, 0.120], [0.130, 0.113]
+    ], 64);
+    meshes.lensBarrel2Metal = barrel2Metal.upload(gl);
+
+    // 10) 多片弧面镀膜镜头玻璃（内片 + 前主凸镜片，跟随二级镜筒）
+    const lensGlassMB = new MeshBuilder();
+    lensGlassMB.merge(buildLensDome(0.088, -0.012, 12, 40), M4.translate(0, 0, 0.065));
+    lensGlassMB.merge(buildLensDome(0.117,  0.026, 18, 52), M4.translate(0, 0, 0.092));
+    meshes.lensGlass = lensGlassMB.upload(gl);
+
+    // 11) 顶面橙色快门键（精致微圆角工业橙键帽，原点在底座）
+    meshes.shutterBtn = buildLatheY([
+      [0.070, -0.030],
+      [0.070,  0.044],
+      [0.064,  0.052],
+      [0.045,  0.051],
+      [0.0,    0.048] // 轻微手指弧凹手感
+    ], 48).upload(gl);
+
+    // 12) 顶面带滚花与刻度指针的拉丝金属曝光旋钮
+    meshes.expDial = buildLatheY([
+      [0.126, -0.022],
+      [0.126,  0.008],
+      [0.134,  0.012],
+      [0.134,  0.062], // 侧面滚花齿纹区
+      [0.126,  0.070],
+      [0.0,    0.070]
+    ], 84, 0.0028, 44, (p) => p === 2).upload(gl);
+
+    // 13) 侧面电源键 + 微型状态指示 LED
+    meshes.powerBtn = buildLatheY([
+      [0.037, -0.025],
+      [0.037,  0.026],
+      [0.032,  0.032],
+      [0.0,    0.032]
+    ], 36).upload(gl);
+    meshes.powerLed = buildLensDome(0.011, 0.006, 8, 20).upload(gl);
+
+    // 14) 侧面相纸暗仓（仓门打开后露出：暗黑内腔框架 + 金属压簧导轨 + 黑色相纸暗盒）
+    const bayBackMB = new MeshBuilder();
+    // 紧贴右侧面机身表面的暗仓底板与边框
+    bayBackMB.merge(
+      buildRoundedBox(0.012, DOOR_H - 0.02, DOOR_W - 0.02, 0.003, 4),
+      M4.translate(BODY.hx - 0.002, DOOR_PIVOT[1] + DOOR_H * 0.5, DOOR_PIVOT[2])
+    );
+    meshes.filmBayBack = bayBackMB.upload(gl);
+
+    // 暗仓内部可装入的相纸暗盒（有纸时显示，附醒目橙色抽拉标签条）
+    const packMB = new MeshBuilder();
+    packMB.merge(buildRoundedBox(0.026, DOOR_H - 0.07, DOOR_W - 0.07, 0.008, 4), M4.identity());
+    meshes.filmPack = packMB.upload(gl);
+    const packTabMB = new MeshBuilder();
+    packTabMB.merge(buildRoundedBox(0.010, 0.065, 0.11, 0.003, 3), M4.translate(0.012, 0.0, 0.0));
+    meshes.filmPackTab = packTabMB.upload(gl);
+
+    // 暗仓内部金属导轨/触点
+    const bayMetalMB = new MeshBuilder();
+    bayMetalMB.merge(
+      buildRoundedBox(0.010, 0.022, DOOR_W - 0.09, 0.003, 3),
+      M4.translate(BODY.hx + 0.003, DOOR_PIVOT[1] + DOOR_H - 0.035, DOOR_PIVOT[2])
+    );
+    bayMetalMB.merge(
+      buildRoundedBox(0.010, 0.022, DOOR_W - 0.09, 0.003, 3),
+      M4.translate(BODY.hx + 0.003, DOOR_PIVOT[1] + 0.035, DOOR_PIVOT[2])
+    );
+    meshes.filmBayMetal = bayMetalMB.upload(gl);
+
+    // 15) 可弹开的相纸仓门（原点在底边铰链 DOOR_PIVOT，向上延伸 [0, DOOR_H]）
+    const doorMB = new MeshBuilder();
+    // 外层奶白色圆角门板
+    doorMB.merge(buildRoundedBox(0.028, DOOR_H, DOOR_W, 0.010, 6), M4.translate(0.010, DOOR_H * 0.5, 0));
+    // 门板上方的 4 条极简 Dieter Rams 风格防滑凸棱
+    for (let i = 0; i < 4; i++) {
+      doorMB.merge(
+        buildRoundedBox(0.010, 0.085, 0.012, 0.003, 3),
+        M4.translate(0.024, DOOR_H - 0.075, -0.045 + i * 0.03)
+      );
+    }
+    meshes.filmDoor = doorMB.upload(gl);
+
+    // 仓门内侧黑色避光衬垫
+    const doorInnerMB = new MeshBuilder();
+    doorInnerMB.merge(buildRoundedBox(0.010, DOOR_H - 0.06, DOOR_W - 0.06, 0.004, 4), M4.translate(-0.005, DOOR_H * 0.5, 0));
+    meshes.filmDoorInner = doorInnerMB.upload(gl);
+
+    // 16) 背面单色点阵屏发光面（正面朝 -Z，故绕 Y 轴旋 180°）
+    const scrMB = new MeshBuilder();
+    scrMB.merge(
+      buildPlaneZ(SCREEN_W, SCREEN_H, 2, 2),
+      M4.mul(M4.translate(SCREEN_CENTER[0], SCREEN_CENTER[1], SCREEN_CENTER[2] - 0.006), M4.rotY(Math.PI))
+    );
+    meshes.screen = scrMB.upload(gl);
+
+    // 17) 拍立得相纸网格
+    meshes.photo = buildPhotoCard(0.64, 0.78, 0.007).upload(gl);
+
+    // 18) 地面设计稿平面
+    const groundMB = new MeshBuilder();
+    const gs = 14.0;
+    groundMB.addVertex(-gs, 0, -gs, 0, 1, 0, 0, 0);
+    groundMB.addVertex( gs, 0, -gs, 0, 1, 0, 1, 0);
+    groundMB.addVertex( gs, 0,  gs, 0, 1, 0, 1, 1);
+    groundMB.addVertex(-gs, 0,  gs, 0, 1, 0, 0, 1);
+    groundMB.addQuad(0, 3, 2, 1);
+    meshes.ground = groundMB.upload(gl);
+
+    return meshes;
+  }
+
+  const meshes = createSceneMeshes();
+  const sound = new SoundSynth();
+
+  // =========================================================================
+  // 9. 相机交互状态机、动画弹簧、拍立得照片池与射线拾取
+  // =========================================================================
+  const MAX_PHOTOS = 16;
+  const MAX_FILM = 8;
+
+  const state = {
+    // 机身状态
+    powered: false,
+    powerAnim: 0,       // 0..1 点阵屏亮度
+    lensExt: 0,         // 0..1 镜筒伸出阻尼值
+    lensVel: 0,
+
+    // 闪光灯充电与爆闪
+    flashCharge: 0,     // 0..1
+    flashCharging: false,
+    flashBurst: 0,      // 0..1 瞬态爆亮强度
+
+    // 相纸余量与仓门
+    filmCount: MAX_FILM,
+    doorOpen: false,
+    doorAnim: 0,        // 0..1 仓门打开动画
+    doorVel: 0,
+    packSlide: 1,       // 1=装入就位，换纸时滑入动画
+
+    // 曝光旋钮 (-2..+2)
+    expStep: 0,
+    dialAngle: 0,       // 实际渲染旋转角（带吸附阻尼）
+    dialVel: 0,
+    dialTarget: 0,
+    dialDragging: false,
+
+    // 按键下沉动画
+    shutterPress: 0,
+    shutterVel: 0,
+    powerPress: 0,
+    powerVel: 0,
+
+    // 出片冷却
+    ejecting: false,
+    themeCursor: 0,
+
+    // 悬停部件高亮
+    hoveredPart: null,
+    hoveredPhoto: null,
+
+    // 照片列表
+    photos: [],
+    topStackOrder: 0,
+    dragPhoto: null,
+    dragPhotoOffset: [0, 0],
+
+    // 轨道视角（默认展示好看的 3/4 工业视角）
+    DEFAULT_YAW: 0.44,
+    DEFAULT_PITCH: 0.27,
+    DEFAULT_DIST: 3.55,
+    yaw: 0.44,
+    pitch: 0.27,
+    dist: 3.55,
+    targetDist: 3.55,
+    velYaw: 0,
+    velPitch: 0,
+    isOrbiting: false,
+    idleTime: 0,        // 松手后的静置时间（控制柔和回正）
+    rearViewMode: false,
+
+    // 状态提示文案
+    statusText: '待机中 · 点击右侧电源键开机',
+    statusTimer: 0
+  };
+
+  // DOM 极简反馈
+  const elStatus = document.getElementById('hud-status');
+  const elReadout = document.getElementById('hud-readout');
+  const btnRear = document.getElementById('btn-rear');
+  const btnMute = document.getElementById('btn-mute');
+
+  function setStatus(msg) {
+    state.statusText = msg;
+    elStatus.textContent = msg;
+  }
+
+  function updateReadout() {
+    const pwr = state.powered ? 'PWR ON' : 'PWR OFF';
+    const expStr = state.expStep > 0 ? `+${state.expStep}` : `${state.expStep}`;
+    const fl = !state.powered ? 'FL --' : (state.flashCharge >= 0.995 ? 'FL RDY' : `FL ${Math.round(state.flashCharge * 100)}%`);
+    elReadout.textContent = `${pwr} · EXP ${expStr} · ${fl} · FILM ${state.filmCount}/${MAX_FILM}`;
+  }
+
+  btnRear.addEventListener('click', () => {
+    sound.playPlasticClick(1.1, 0.16);
+    state.rearViewMode = !state.rearViewMode;
+    btnRear.classList.toggle('active', state.rearViewMode);
+    btnRear.textContent = state.rearViewMode ? '返回正面' : '背面屏幕';
+    state.velYaw = 0;
+    state.velPitch = 0;
+    state.idleTime = 10; // 立刻启动平滑转向目标角
+  });
+
+  btnMute.addEventListener('click', () => {
+    sound.muted = !sound.muted;
+    if (sound.muted) sound.stopFlashCharge();
+    btnMute.textContent = sound.muted ? '音效: 关' : '音效: 开';
+    btnMute.classList.toggle('active', sound.muted);
+    if (!sound.muted) sound.playPlasticClick(1.2, 0.2);
+  });
+
+  // =========================================================================
+  // 10. 相机核心操作动作
+  // =========================================================================
+  function togglePower() {
+    state.powerVel = 8.5;
+    sound.playPlasticClick(1.0, 0.35);
+    state.powered = !state.powered;
+    if (state.powered) {
+      sound.playLensMotor(true);
+      if (state.flashCharge < 0.99) {
+        state.flashCharging = true;
+        sound.playFlashCharge(2.1 * (1.0 - state.flashCharge));
+      }
+      setStatus(state.filmCount > 0 ? '已开机 · 闪光灯充电中，稍候按橙色快门拍照' : '已开机 · 相纸已用完，点击右侧仓门更换');
+    } else {
+      sound.stopFlashCharge();
+      state.flashCharging = false;
+      sound.playLensMotor(false);
+      setStatus('已关机 · 点击右侧电源键重新开机');
+    }
+    updateReadout();
+  }
+
+  function triggerShutter() {
+    state.shutterVel = 11.0;
+    if (!state.powered) {
+      sound.playPlasticClick(0.95, 0.30);
+      setStatus('请先点击右侧电源键开机');
+      return;
+    }
+    if (state.doorOpen) {
+      sound.playPlasticClick(0.85, 0.28);
+      setStatus('相纸仓门未闭合 · 请先点击仓门合上');
+      return;
+    }
+    if (state.ejecting) {
+      sound.playPlasticClick(1.1, 0.20);
+      return;
+    }
+    if (state.filmCount <= 0) {
+      sound.playPlasticClick(0.72, 0.34);
+      setStatus('剩余 0 张 · 点击右侧相纸仓门弹开并更换相纸');
+      return;
+    }
+    if (state.flashCharge < 0.96) {
+      sound.playPlasticClick(1.15, 0.22);
+      setStatus(`闪光灯充电中 (${Math.round(state.flashCharge * 100)}%) · 请稍候`);
+      return;
+    }
+
+    // 正式拍摄！
+    sound.stopFlashCharge();
+    sound.playShutter();
+    state.flashBurst = 1.0;
+    state.flashCharge = 0.0;
+    state.flashCharging = false;
+    state.filmCount = Math.max(0, state.filmCount - 1);
+    state.ejecting = true;
+
+    setStatus(state.filmCount > 0
+      ? `正在出片与显影中 · 剩余 ${state.filmCount} 张（拖动桌面照片可自由摆放）`
+      : '最后一张已出片 · 相纸用尽，点击右侧仓门可换新相纸');
+    updateReadout();
+
+    // 生成一张全新随机种子的拍立得相纸
+    spawnPhoto();
+
+    // 稍微停顿 110ms 启动马达推纸声
+    setTimeout(() => {
+      sound.playEjectMotor(1.25);
+    }, 110);
+
+    // 出片完成后自动为下一张闪光灯蓄能
+    setTimeout(() => {
+      state.ejecting = false;
+      if (state.powered && state.filmCount > 0) {
+        state.flashCharging = true;
+        sound.playFlashCharge(1.75);
+      }
+      updateReadout();
+    }, 1420);
+  }
+
+  function spawnPhoto() {
+    // 若超出上限则移除最早一张，维持 60fps
+    if (state.photos.length >= MAX_PHOTOS) {
+      state.photos.shift();
+    }
+    state.topStackOrder++;
+    const idx = state.photos.length;
+    // 在相机前方黄金展示区按自然扇形错开散落（兼顾清晰观赏与叠放美感）
+    const fanSlots = [-0.42, 0.32, -0.06, 0.56, -0.62, 0.12];
+    const baseSlotX = fanSlots[(state.topStackOrder - 1) % fanSlots.length];
+    const spreadX = baseSlotX + (Math.random() - 0.5) * 0.22;
+    const spreadZ = 1.05 + ((state.topStackOrder - 1) % 3) * 0.16 + Math.random() * 0.12;
+    const landYaw = (Math.random() - 0.5) * 0.48;
+
+    const theme = state.themeCursor % 5;
+    state.themeCursor++;
+
+    const photo = {
+      id: state.topStackOrder,
+      seed: Math.random() * 1000 + state.topStackOrder * 17.31,
+      theme,
+      exposure: state.expStep,
+      develop: 0.0,       // 0 -> 1 耗时 10 秒
+      ejectT: 0.0,        // 0 -> 1 推出阶段 (1.28s)
+      dropT: 0.0,         // 0 -> 1 下落至桌面阶段 (0.48s)
+      phase: 'eject',     // 'eject' | 'drop' | 'table'
+      pos: [0, SLOT_CENTER[1], BODY.hz - 0.34],
+      rotY: 0,
+      rotX: 0,
+      bend: 0,
+      targetX: clamp(spreadX, -1.25, 1.25),
+      targetZ: clamp(spreadZ, 0.92, 1.85),
+      targetYaw: landYaw,
+      stackOrder: state.topStackOrder,
+      lift: 0,            // 0=平放地面，>0 被拾起抬升
+      targetLift: 0,
+      modelMat: M4.identity()
+    };
+    state.photos.push(photo);
+  }
+
+  function handleDoorClick() {
+    if (!state.doorOpen) {
+      state.doorOpen = true;
+      state.doorVel = 2.6;
+      sound.playDoor(true);
+      if (state.filmCount === 0) {
+        setStatus('相纸仓已打开 · 再点一下仓门或仓内即可装入全新 8 张相纸');
+      } else {
+        setStatus(`相纸仓已打开（剩余 ${state.filmCount} 张）· 再点一下装入新相纸并闭合`);
+      }
+    } else {
+      // 仓门已弹开：再点一下即装入新相纸并自动带阻尼闭合！
+      state.filmCount = MAX_FILM;
+      state.packSlide = 0.0; // 触发新暗盒滑入动画
+      sound.playReloadPack();
+      setTimeout(() => {
+        state.doorOpen = false;
+        state.doorVel = -2.0;
+        if (state.powered && state.flashCharge < 0.99 && !state.flashCharging) {
+          state.flashCharging = true;
+          sound.playFlashCharge(1.6 * (1.0 - state.flashCharge));
+        }
+        setStatus('已装入全新 8 张相纸 · 仓门闭合就绪');
+        updateReadout();
+      }, 220);
+    }
+    updateReadout();
+  }
+
+  function setExposureStep(newStep) {
+    const clamped = clamp(Math.round(newStep), -2, 2);
+    if (clamped !== state.expStep) {
+      state.expStep = clamped;
+      sound.playDialDetent(clamped);
+      const label = clamped > 0 ? `+${clamped} EV（更亮）` : (clamped < 0 ? `${clamped} EV（更暗）` : '0 EV（标准曝光）');
+      setStatus(`曝光补偿已调至 ${label}`);
+      updateReadout();
+    }
+    state.dialTarget = state.expStep * 0.56;
+  }
+
+  // =========================================================================
+  // 11. 射线拾取（精确变换到部件局部 OBB 空间检测）
+  // =========================================================================
+  let projMat = M4.identity();
+  let viewMat = M4.identity();
+  let projViewMat = M4.identity();
+  let invProjViewMat = M4.identity();
+  let camPos = [0, 0, 3.5];
+
+  // 每帧更新所有动态部件的 Model Matrix 及拾取包围盒
+  const dynMats = {
+    body: M4.identity(),
+    barrel1: M4.identity(),
+    barrel2: M4.identity(),
+    shutter: M4.identity(),
+    dial: M4.identity(),
+    power: M4.identity(),
+    led: M4.identity(),
+    door: M4.identity(),
+    filmPack: M4.identity()
+  };
+
+  function screenToRay(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+    const pNear = M4.transformPoint(invProjViewMat, [nx, ny, -1]);
+    const pFar  = M4.transformPoint(invProjViewMat, [nx, ny,  1]);
+    return { origin: pNear, dir: V3.norm(V3.sub(pFar, pNear)) };
+  }
+
+  // 射线与局部 AABB 相交，返回命中距离 t 或 null
+  function intersectRayOBB(ray, worldMat, minB, maxB) {
+    const inv = M4.invert(worldMat);
+    const o = M4.transformPoint(inv, ray.origin);
+    const d = M4.transformDir(inv, ray.dir);
+    let tmin = -Infinity, tmax = Infinity;
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(d[i]) < 1e-7) {
+        if (o[i] < minB[i] || o[i] > maxB[i]) return null;
+      } else {
+        let t1 = (minB[i] - o[i]) / d[i];
+        let t2 = (maxB[i] - o[i]) / d[i];
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+        tmin = Math.max(tmin, t1);
+        tmax = Math.min(tmax, t2);
+        if (tmin > tmax) return null;
+      }
+    }
+    return tmax > 0 ? Math.max(tmin, 0) : null;
+  }
+
+  function rayToTableXZ(ray, yPlane = 0.02) {
+    if (Math.abs(ray.dir[1]) < 1e-5) return null;
+    const t = (yPlane - ray.origin[1]) / ray.dir[1];
+    if (t < 0) return null;
+    return [ray.origin[0] + ray.dir[0] * t, ray.origin[2] + ray.dir[2] * t];
+  }
+
+  // 射线与照片卡片平面精确求交（低仰角也能 100% 稳定抓起）
+  function intersectRayPhoto(ray, ph) {
+    const inv = M4.invert(ph.modelMat);
+    const o = M4.transformPoint(inv, ray.origin);
+    const d = M4.transformDir(inv, ray.dir);
+    if (Math.abs(d[1]) < 1e-6) return null;
+    const t = -o[1] / d[1];
+    if (t <= 0) return null;
+    const hx = o[0] + d[0] * t;
+    const hz = o[2] + d[2] * t;
+    if (Math.abs(hx) <= 0.345 && Math.abs(hz) <= 0.415) {
+      return t;
+    }
+    return null;
+  }
+
+  function pickAt(clientX, clientY) {
+    const ray = screenToRay(clientX, clientY);
+    let best = null;
+
+    const testPart = (name, mat, minB, maxB, extra = null) => {
+      const t = intersectRayOBB(ray, mat, minB, maxB);
+      if (t !== null && (!best || t < best.t)) {
+        best = { name, t, extra };
+      }
+    };
+
+    // 1) 相机可交互部件（包围盒略宽容，手感爽利）
+    testPart('shutter', dynMats.shutter, [-0.105, -0.02, -0.105], [0.105, 0.085, 0.105]);
+    testPart('dial',    dynMats.dial,    [-0.165, -0.02, -0.165], [0.165, 0.095, 0.165]);
+    testPart('power',   dynMats.power,   [-0.07,  -0.02, -0.07],  [0.07,  0.065, 0.07]);
+    testPart('door',    dynMats.door,    [-0.03,  -0.01, -DOOR_W * 0.54], [0.055, DOOR_H + 0.01, DOOR_W * 0.54]);
+    // 当仓门打开时，点右侧露出的暗仓/相纸盒区域也视为仓门换纸动作
+    if (state.doorOpen) {
+      testPart('door', M4.identity(), [BODY.hx - 0.03, DOOR_PIVOT[1], DOOR_PIVOT[2] - DOOR_W * 0.52], [BODY.hx + 0.08, DOOR_PIVOT[1] + DOOR_H, DOOR_PIVOT[2] + DOOR_W * 0.52]);
+    }
+
+    // 2) 落地照片（精确卡片平面求交，优先拾取最顶层照片）
+    let bestPhoto = null;
+    for (let i = 0; i < state.photos.length; i++) {
+      const ph = state.photos[i];
+      if (ph.phase !== 'table') continue;
+      const t = intersectRayPhoto(ray, ph);
+      if (t !== null) {
+        if (!bestPhoto || ph.stackOrder > bestPhoto.extra.stackOrder) {
+          bestPhoto = { name: 'photo', t, extra: ph };
+        }
+      }
+    }
+    if (bestPhoto && (!best || bestPhoto.t < best.t + 0.08)) {
+      best = bestPhoto;
+    }
+
+    return best;
+  }
+
+  // =========================================================================
+  // 12. 指针/滚轮交互事件绑定
+  // =========================================================================
+  let pointerDown = false;
+  let pointerStartX = 0, pointerStartY = 0;
+  let lastX = 0, lastY = 0;
+  let movedDist = 0;
+  let downHit = null;
+  let dialStartAngle = 0;
+
+  function updateCursor() {
+    canvas.className = '';
+    if (state.dragPhoto) {
+      canvas.classList.add('photo-dragging');
+    } else if (state.dialDragging) {
+      canvas.classList.add('dial');
+    } else if (state.isOrbiting) {
+      canvas.classList.add('dragging');
+    } else if (state.hoveredPart === 'dial') {
+      canvas.classList.add('dial');
+    } else if (state.hoveredPart === 'photo') {
+      canvas.classList.add('photo-grab');
+    } else if (state.hoveredPart) {
+      canvas.classList.add('pointer');
+    }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    canvas.setPointerCapture(e.pointerId);
+    sound.ensure(); // 用户首次手势激活 AudioContext，无控制台警告
+    pointerDown = true;
+    pointerStartX = lastX = e.clientX;
+    pointerStartY = lastY = e.clientY;
+    movedDist = 0;
+    state.idleTime = 0;
+
+    downHit = pickAt(e.clientX, e.clientY);
+
+    if (downHit && downHit.name === 'dial') {
+      state.dialDragging = true;
+      dialStartAngle = state.dialAngle;
+      state.velYaw = 0; state.velPitch = 0;
+    } else if (downHit && downHit.name === 'photo') {
+      const ph = downHit.extra;
+      state.dragPhoto = ph;
+      state.topStackOrder++;
+      ph.stackOrder = state.topStackOrder;
+      ph.targetLift = 0.22;
+      sound.playPhotoTap(true);
+      const ray = screenToRay(e.clientX, e.clientY);
+      const hitXZ = rayToTableXZ(ray, 0.04);
+      if (hitXZ) {
+        state.dragPhotoOffset = [ph.pos[0] - hitXZ[0], ph.pos[2] - hitXZ[1]];
+      } else {
+        state.dragPhotoOffset = [0, 0];
+      }
+      state.velYaw = 0; state.velPitch = 0;
+    } else if (downHit && (downHit.name === 'shutter' || downHit.name === 'power' || downHit.name === 'door')) {
+      // 等待 pointerup 确认点击，若用户大幅拖动则转为旋转机身
+      state.isOrbiting = false;
+    } else {
+      state.isOrbiting = true;
+      state.rearViewMode = false;
+      btnRear.classList.remove('active');
+      btnRear.textContent = '背面屏幕';
+    }
+    updateCursor();
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+
+    if (!pointerDown) {
+      const hit = pickAt(e.clientX, e.clientY);
+      state.hoveredPart = hit ? hit.name : null;
+      state.hoveredPhoto = (hit && hit.name === 'photo') ? hit.extra : null;
+      updateCursor();
+      return;
+    }
+
+    movedDist += Math.hypot(dx, dy);
+    state.idleTime = 0;
+
+    if (state.dialDragging) {
+      const totalDx = (e.clientX - pointerStartX) - (e.clientY - pointerStartY) * 0.5;
+      const rawAngle = clamp(dialStartAngle + totalDx * 0.018, -2 * 0.56 - 0.14, 2 * 0.56 + 0.14);
+      state.dialAngle = rawAngle;
+      const nearestStep = clamp(Math.round(rawAngle / 0.56), -2, 2);
+      if (nearestStep !== state.expStep) {
+        setExposureStep(nearestStep);
+      }
+      return;
+    }
+
+    if (state.dragPhoto) {
+      const ray = screenToRay(e.clientX, e.clientY);
+      const hitXZ = rayToTableXZ(ray, 0.10);
+      if (hitXZ) {
+        let tx = clamp(hitXZ[0] + state.dragPhotoOffset[0], -2.6, 2.6);
+        let tz = clamp(hitXZ[1] + state.dragPhotoOffset[1], -1.8, 2.8);
+        // 避免照片被硬生生拖进机身内部穿模
+        if (Math.abs(tx) < 0.88 && Math.abs(tz) < 0.72) {
+          if (tz >= 0) tz = 0.74;
+          else tz = -0.74;
+        }
+        state.dragPhoto.targetX = tx;
+        state.dragPhoto.targetZ = tz;
+      }
+      return;
+    }
+
+    // 如果在按键上按住并大幅拖动超过 8px，平滑切换为旋转机身
+    if (!state.isOrbiting && movedDist > 8) {
+      state.isOrbiting = true;
+      downHit = null;
+      state.rearViewMode = false;
+      btnRear.classList.remove('active');
+      btnRear.textContent = '背面屏幕';
+      updateCursor();
+    }
+
+    if (state.isOrbiting) {
+      const sens = 0.0064;
+      state.yaw -= dx * sens;
+      state.pitch = clamp(state.pitch + dy * sens, 0.05, 1.32);
+      state.velYaw = clamp(-dx * sens * 9.0, -4.5, 4.5);
+      state.velPitch = clamp(dy * sens * 9.0, -3.5, 3.5);
+    }
+  });
+
+  function onPointerUp() {
+    if (!pointerDown) return;
+    pointerDown = false;
+
+    if (state.dialDragging) {
+      state.dialDragging = false;
+      // 若几乎未拖动而是单击旋钮，循环切换下一档曝光
+      if (movedDist < 6) {
+        const next = state.expStep >= 2 ? -2 : state.expStep + 1;
+        setExposureStep(next);
+      } else {
+        // 松手自动吸附到最近整数档位
+        setExposureStep(Math.round(state.dialAngle / 0.56));
+      }
+    } else if (state.dragPhoto) {
+      const ph = state.dragPhoto;
+      ph.targetLift = 0.0;
+      // 若只是轻点照片，微微旋转一点角度让手感更俏皮生动
+      if (movedDist < 6) {
+        ph.targetYaw += (Math.random() - 0.5) * 0.14;
+      }
+      sound.playPhotoTap(false);
+      state.dragPhoto = null;
+    } else if (downHit && movedDist <= 8) {
+      if (downHit.name === 'power') togglePower();
+      else if (downHit.name === 'shutter') triggerShutter();
+      else if (downHit.name === 'door') handleDoorClick();
+    }
+
+    state.isOrbiting = false;
+    downHit = null;
+    updateCursor();
+  }
+
+  canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointercancel', onPointerUp);
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    state.idleTime = 0;
+    state.targetDist = clamp(state.targetDist + e.deltaY * 0.0022, 2.05, 5.6);
+  }, { passive: false });
+
+  // =========================================================================
+  // 13. 物理阻尼与逐帧状态更新
+  // =========================================================================
+  function updateSimulation(dt) {
+    // 1) 轨道相机惯性与松手后缓慢柔和回正
+    if (!state.isOrbiting) {
+      state.yaw += state.velYaw * dt;
+      state.pitch = clamp(state.pitch + state.velPitch * dt, 0.05, 1.32);
+      const damp = Math.exp(-dt * 8.2);
+      state.velYaw *= damp;
+      state.velPitch *= damp;
+
+      if (!pointerDown) {
+        state.idleTime += dt;
+        const targetYaw = state.rearViewMode ? (Math.PI - 0.16) : state.DEFAULT_YAW;
+        const targetPitch = state.rearViewMode ? 0.19 : state.DEFAULT_PITCH;
+
+        // 拖动或看背面后留出舒适停顿，随后柔和缓慢回正到默认角度
+        const angleToDefault = Math.atan2(Math.sin(state.DEFAULT_YAW - state.yaw), Math.cos(state.DEFAULT_YAW - state.yaw));
+        const waitSec = state.rearViewMode ? 0.0 : (Math.abs(angleToDefault) > 1.3 ? 4.2 : 2.2);
+
+        if (state.idleTime > waitSec) {
+          const diffYaw = Math.atan2(Math.sin(targetYaw - state.yaw), Math.cos(targetYaw - state.yaw));
+          const diffPitch = targetPitch - state.pitch;
+          const speed = state.rearViewMode ? 7.2 : 1.05; // 背面切换利落，默认松手回正优雅缓慢
+          const k = 1.0 - Math.exp(-dt * speed);
+          state.yaw += diffYaw * k;
+          state.pitch += diffPitch * k;
+        }
+      }
+    }
+    state.dist = lerp(state.dist, state.targetDist, 1.0 - Math.exp(-dt * 10.0));
+
+    // 2) 镜筒阻尼弹簧伸缩（过阻尼/微欠阻尼精密机械手感）
+    const lensTarget = state.powered ? 1.0 : 0.0;
+    const lensAcc = (lensTarget - state.lensExt) * 62.0 - state.lensVel * 12.2;
+    state.lensVel += lensAcc * dt;
+    state.lensExt = clamp(state.lensExt + state.lensVel * dt, 0.0, 1.08);
+
+    // 3) 点阵屏柔和开关机渐亮渐暗
+    state.powerAnim = lerp(state.powerAnim, state.powered ? 1.0 : 0.0, 1.0 - Math.exp(-dt * 9.0));
+
+    // 4) 闪光灯充电与爆闪瞬间衰减
+    if (state.powered && state.flashCharging) {
+      state.flashCharge = Math.min(1.0, state.flashCharge + dt * 0.50);
+      if (state.flashCharge >= 1.0) {
+        state.flashCharging = false;
+        if (state.filmCount > 0) {
+          setStatus('闪光灯就绪 · 点击顶部橙色快门拍照，或拖动金属旋钮调曝光');
+        }
+      }
+      updateReadout();
+    } else if (!state.powered) {
+      state.flashCharge = Math.max(0.0, state.flashCharge - dt * 0.25);
+    }
+    if (state.flashBurst > 0.0005) {
+      state.flashBurst *= Math.exp(-dt * 11.5);
+      if (state.flashBurst < 0.001) state.flashBurst = 0;
+    }
+
+    // 5) 按键下沉与弹性回弹动画
+    const sAcc = -state.shutterPress * 220.0 - state.shutterVel * 19.0;
+    state.shutterVel += sAcc * dt;
+    state.shutterPress = clamp(state.shutterPress + state.shutterVel * dt, 0.0, 1.0);
+
+    const pAcc = -state.powerPress * 200.0 - state.powerVel * 18.0;
+    state.powerVel += pAcc * dt;
+    state.powerPress = clamp(state.powerPress + state.powerVel * dt, 0.0, 1.0);
+
+    // 6) 曝光旋钮松手档位吸附弹簧
+    if (!state.dialDragging) {
+      const dAcc = (state.dialTarget - state.dialAngle) * 180.0 - state.dialVel * 18.0;
+      state.dialVel += dAcc * dt;
+      state.dialAngle += state.dialVel * dt;
+    }
+
+    // 7) 相纸仓门带阻尼弹性开合
+    const doorTarget = state.doorOpen ? 1.0 : 0.0;
+    const doorAcc = (doorTarget - state.doorAnim) * 54.0 - state.doorVel * 10.5;
+    state.doorVel += doorAcc * dt;
+    state.doorAnim = clamp(state.doorAnim + state.doorVel * dt, 0.0, 1.12);
+
+    if (state.packSlide < 1.0) {
+      state.packSlide = Math.min(1.0, state.packSlide + dt * 5.2);
+    }
+
+    // 8) 所有拍立得相纸：出片、下落堆叠、拖拽与 10 秒显影
+    for (let i = 0; i < state.photos.length; i++) {
+      const ph = state.photos[i];
+      // 10 秒真实显影推进（出片瞬间即开始缓缓显影）
+      if (ph.develop < 1.0) {
+        ph.develop = Math.min(1.0, ph.develop + dt / 10.0);
+      }
+
+      if (ph.phase === 'eject') {
+        ph.ejectT = Math.min(1.0, ph.ejectT + dt / 1.25);
+        const e = smoothstep(0.0, 1.0, ph.ejectT);
+        // 从机身内部出片口平稳推出来
+        ph.pos[0] = 0.0;
+        ph.pos[1] = SLOT_CENTER[1];
+        ph.pos[2] = lerp(BODY.hz - 0.36, BODY.hz + 0.42, e);
+        ph.rotY = 0;
+        ph.rotX = lerp(0.0, 0.14, smoothstep(0.45, 1.0, e));
+        ph.bend = Math.sin(e * Math.PI) * 0.65 * smoothstep(0.2, 0.8, e);
+        if (ph.ejectT >= 1.0) {
+          ph.phase = 'drop';
+          ph.dropT = 0.0;
+          ph.dropStart = [...ph.pos];
+        }
+      } else if (ph.phase === 'drop') {
+        ph.dropT = Math.min(1.0, ph.dropT + dt / 0.52);
+        const d = ph.dropT;
+        const easeOut = 1.0 - Math.pow(1.0 - d, 3);
+        const stackY = 0.0045 + ph.stackOrder * 0.0078;
+        ph.pos[0] = lerp(ph.dropStart[0], ph.targetX, easeOut);
+        ph.pos[2] = lerp(ph.dropStart[2], ph.targetZ, easeOut);
+        // 抛物轻微下落弧线
+        const arc = Math.sin(d * Math.PI) * 0.045;
+        ph.pos[1] = lerp(ph.dropStart[1], stackY, easeOut * easeOut) + arc;
+        ph.rotY = lerp(0, ph.targetYaw, easeOut);
+        ph.rotX = lerp(0.14, 0.0, easeOut);
+        ph.bend = lerp(0.35, 0.0, easeOut);
+        if (ph.dropT >= 1.0) {
+          ph.phase = 'table';
+          sound.playPhotoTap(false);
+        }
+      } else {
+        // 桌面静止/拾起拖拽态（悬停轻微浮起提示可拾取）
+        const hoverLift = (state.dragPhoto !== ph && state.hoveredPhoto === ph) ? 0.018 : 0.0;
+        ph.lift = lerp(ph.lift, ph.targetLift + hoverLift, 1.0 - Math.exp(-dt * 14.0));
+        const stackY = 0.0045 + ph.stackOrder * 0.0078;
+        ph.pos[0] = lerp(ph.pos[0], ph.targetX, 1.0 - Math.exp(-dt * 18.0));
+        ph.pos[2] = lerp(ph.pos[2], ph.targetZ, 1.0 - Math.exp(-dt * 18.0));
+        ph.pos[1] = stackY + ph.lift;
+        ph.rotY = lerp(ph.rotY, ph.targetYaw, 1.0 - Math.exp(-dt * 12.0));
+        // 拾起时略朝观众微微抬起一角，便于欣赏画面
+        ph.rotX = -ph.lift * 0.85;
+        ph.bend = 0.0;
+      }
+
+      // 构建每张相纸的世界矩阵
+      let pm = M4.translate(ph.pos[0], ph.pos[1], ph.pos[2]);
+      pm = M4.mul(pm, M4.rotY(ph.rotY));
+      pm = M4.mul(pm, M4.rotX(ph.rotX));
+      ph.modelMat = pm;
+    }
+
+    // 9) 更新相机各活动部件世界矩阵
+    const ext1 = state.lensExt * 0.135;
+    const ext2 = state.lensExt * 0.225;
+    dynMats.barrel1 = M4.translate(LENS_CENTER[0], LENS_CENTER[1], LENS_CENTER[2] + ext1);
+    dynMats.barrel2 = M4.translate(LENS_CENTER[0], LENS_CENTER[1], LENS_CENTER[2] + ext2);
+
+    // 顶面橙色快门键（沿斜面法线方向按下）
+    let sm = M4.translate(SHUTTER_POS[0], SHUTTER_POS[1], SHUTTER_POS[2]);
+    sm = M4.mul(sm, M4.rotX(TOP_SLOPE_ANGLE));
+    sm = M4.mul(sm, M4.translate(0, -state.shutterPress * 0.028, 0));
+    dynMats.shutter = sm;
+
+    // 顶面金属曝光旋钮（紧贴斜面 + 绕局部 Y 轴旋转）
+    let dm = M4.translate(DIAL_POS[0], DIAL_POS[1], DIAL_POS[2]);
+    dm = M4.mul(dm, M4.rotX(TOP_SLOPE_ANGLE));
+    dm = M4.mul(dm, M4.rotY(state.dialAngle));
+    dynMats.dial = dm;
+
+    // 右侧面电源键（绕 Z 旋 -90° 朝向 +X，按下向内缩）
+    let pwm = M4.translate(POWER_POS[0] - state.powerPress * 0.018, POWER_POS[1], POWER_POS[2]);
+    pwm = M4.mul(pwm, M4.rotZ(-Math.PI * 0.5));
+    dynMats.power = pwm;
+
+    let ledm = M4.translate(LED_POS[0] + 0.001, LED_POS[1], LED_POS[2]);
+    ledm = M4.mul(ledm, M4.rotY(Math.PI * 0.5));
+    dynMats.led = ledm;
+
+    // 右侧面相纸仓门（绕底边 Z 轴向外弹开最多 72°）
+    let drm = M4.translate(DOOR_PIVOT[0], DOOR_PIVOT[1], DOOR_PIVOT[2]);
+    drm = M4.mul(drm, M4.rotZ(-state.doorAnim * 1.24));
+    dynMats.door = drm;
+
+    // 暗仓内部相纸盒（换纸时滑入）
+    const slideOffset = (1.0 - smoothstep(0, 1, state.packSlide)) * 0.20;
+    dynMats.filmPack = M4.translate(BODY.hx + 0.002 + slideOffset, DOOR_PIVOT[1] + DOOR_H * 0.5, DOOR_PIVOT[2]);
+  }
+
+  // =========================================================================
+  // 14. WebGL2 主渲染循环（60fps）
+  // =========================================================================
+  const photoShadowData = new Float32Array(MAX_PHOTOS * 4);
+  const flashWorldPos = [FLASH_CENTER[0], FLASH_CENTER[1], FLASH_CENTER[2] + 0.08];
+
+  function drawPBRMesh(mesh, modelMat, opts) {
+    const u = progPBR.u;
+    gl.uniformMatrix4fv(u.uModel, false, modelMat);
+    gl.uniformMatrix3fv(u.uNormalMat, false, M4.normalMat3(modelMat));
+    gl.uniform3fv(u.uAlbedo, opts.albedo);
+    gl.uniform1f(u.uMetallic, opts.metallic ?? 0.0);
+    gl.uniform1f(u.uRoughness, opts.roughness ?? 0.45);
+    gl.uniform1i(u.uMatType, opts.matType ?? 0);
+    gl.uniform3fv(u.uEmissive, opts.emissive || [0, 0, 0]);
+    gl.uniform1f(u.uAlpha, opts.alpha ?? 1.0);
+    gl.uniform1f(u.uHoverBoost, opts.hover ? 1.0 : 0.0);
+
+    gl.bindVertexArray(mesh.vao);
+    gl.drawElements(gl.TRIANGLES, mesh.count, mesh.type, 0);
+  }
+
+  function resizeIfNeeded() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(canvas.clientWidth * dpr);
+    const h = Math.floor(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      gl.viewport(0, 0, w, h);
+    }
+  }
+
+  let lastTime = performance.now();
+
+  function render(now) {
+    requestAnimationFrame(render);
+    const dt = Math.min((now - lastTime) * 0.001, 0.05);
+    lastTime = now;
+    const tSec = now * 0.001;
+
+    resizeIfNeeded();
+    updateSimulation(dt);
+
+    // 计算观察相机矩阵
+    const target = [0.0, 0.48, 0.14];
+    const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+    const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
+    camPos = [
+      target[0] + state.dist * cp * sy,
+      target[1] + state.dist * sp,
+      target[2] + state.dist * cp * cy
+    ];
+    const aspect = canvas.width / Math.max(1, canvas.height);
+    projMat = M4.perspective(36 * Math.PI / 180, aspect, 0.1, 40.0);
+    viewMat = M4.lookAt(camPos, target, [0, 1, 0]);
+    projViewMat = M4.mul(projMat, viewMat);
+    invProjViewMat = M4.invert(projViewMat);
+
+    // 清屏（浅设计稿背景底色，闪光瞬间微亮）
+    const flBg = state.flashBurst * 0.08;
+    gl.clearColor(0.925 + flBg, 0.933 + flBg, 0.914 + flBg, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+
+    // -----------------------------------------------------------------------
+    // Pass 1: 浅色设计稿地面（细网格 + 柔和接触阴影 + 照片动态阴影 + 闪光打亮）
+    // -----------------------------------------------------------------------
+    gl.useProgram(progGround.prog);
+    gl.uniformMatrix4fv(progGround.u.uProjView, false, projViewMat);
+    gl.uniform1f(progGround.u.uFlash, state.flashBurst);
+    gl.uniform3fv(progGround.u.uFlashWorldPos, flashWorldPos);
+    gl.uniform1f(progGround.u.uDoorOpen, state.doorAnim);
+
+    let shCount = 0;
+    for (let i = 0; i < state.photos.length && shCount < MAX_PHOTOS; i++) {
+      const ph = state.photos[i];
+      if (ph.phase === 'eject' && ph.ejectT < 0.35) continue;
+      photoShadowData[shCount * 4 + 0] = ph.pos[0];
+      photoShadowData[shCount * 4 + 1] = ph.pos[2];
+      photoShadowData[shCount * 4 + 2] = ph.rotY;
+      photoShadowData[shCount * 4 + 3] = Math.max(0, ph.pos[1] - 0.01);
+      shCount++;
+    }
+    gl.uniform1i(progGround.u.uPhotoCount, shCount);
+    gl.uniform4fv(progGround.u.uPhotoShadows, photoShadowData);
+    gl.bindVertexArray(meshes.ground.vao);
+    gl.drawElements(gl.TRIANGLES, meshes.ground.count, meshes.ground.type, 0);
+
+    // -----------------------------------------------------------------------
+    // Pass 2: 不透明 3D 相机部件（PBR 材质）
+    // -----------------------------------------------------------------------
+    gl.useProgram(progPBR.prog);
+    gl.uniformMatrix4fv(progPBR.u.uProjView, false, projViewMat);
+    gl.uniform3fv(progPBR.u.uCamPos, camPos);
+    gl.uniform1f(progPBR.u.uFlash, state.flashBurst);
+    gl.uniform3fv(progPBR.u.uFlashWorldPos, flashWorldPos);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, silkTex);
+    gl.uniform1i(progPBR.u.uSilkTex, 0);
+
+    // 哑光奶白色外壳（含 4 面精准投影丝印，温润 Dieter Rams 暖米白）
+    const CREAM = [0.855, 0.840, 0.798];
+    const DARK_CHARCOAL = [0.105, 0.112, 0.118];
+    const RUBBER_DARK = [0.075, 0.080, 0.085];
+    const BRUSHED_SILVER = [0.76, 0.77, 0.78];
+    const ORANGE_SHUTTER = [0.91, 0.30, 0.095];
+
+    drawPBRMesh(meshes.body, dynMats.body, { albedo: CREAM, metallic: 0.0, roughness: 0.47, matType: 1 });
+    drawPBRMesh(meshes.feet, dynMats.body, { albedo: RUBBER_DARK, metallic: 0.0, roughness: 0.80, matType: 6 });
+    drawPBRMesh(meshes.darkTrim, dynMats.body, { albedo: DARK_CHARCOAL, metallic: 0.04, roughness: 0.44, matType: 0 });
+    drawPBRMesh(meshes.metalTrim, dynMats.body, { albedo: BRUSHED_SILVER, metallic: 0.94, roughness: 0.24, matType: 2 });
+
+    // 闪光灯内部氙气灯管
+    const tubeEmit = state.flashBurst > 0.002
+      ? [16.0 * state.flashBurst, 15.0 * state.flashBurst, 13.0 * state.flashBurst]
+      : [0.06, 0.07, 0.08];
+    drawPBRMesh(meshes.flashTube, dynMats.body, {
+      albedo: [0.88, 0.92, 0.95],
+      emissive: tubeEmit,
+      matType: 5
+    });
+
+    // 伸缩镜筒 1 级（带对焦刻度纹理环与拉丝铝圈）
+    drawPBRMesh(meshes.lensBarrel1Dark, dynMats.barrel1, { albedo: [0.095, 0.100, 0.106], metallic: 0.06, roughness: 0.50, matType: 6 });
+    drawPBRMesh(meshes.lensBarrel1Metal, dynMats.barrel1, { albedo: BRUSHED_SILVER, metallic: 0.94, roughness: 0.22, matType: 2 });
+
+    // 伸缩镜筒 2 级（多层消光台阶 + 前拉丝装饰圈）
+    drawPBRMesh(meshes.lensBarrel2Dark, dynMats.barrel2, { albedo: [0.065, 0.068, 0.072], metallic: 0.05, roughness: 0.56, matType: 0 });
+    drawPBRMesh(meshes.lensBarrel2Metal, dynMats.barrel2, { albedo: [0.70, 0.72, 0.74], metallic: 0.95, roughness: 0.20, matType: 2 });
+
+    // 顶面橙色快门键
+    drawPBRMesh(meshes.shutterBtn, dynMats.shutter, {
+      albedo: ORANGE_SHUTTER,
+      metallic: 0.0,
+      roughness: 0.36,
+      matType: 0,
+      hover: state.hoveredPart === 'shutter'
+    });
+
+    // 顶面拉丝金属曝光旋钮
+    drawPBRMesh(meshes.expDial, dynMats.dial, {
+      albedo: [0.79, 0.80, 0.81],
+      metallic: 0.94,
+      roughness: 0.23,
+      matType: 2,
+      hover: state.hoveredPart === 'dial' || state.dialDragging
+    });
+
+    // 右侧面电源键 + 状态 LED
+    drawPBRMesh(meshes.powerBtn, dynMats.power, {
+      albedo: [0.22, 0.23, 0.24],
+      metallic: 0.72,
+      roughness: 0.30,
+      matType: 2,
+      hover: state.hoveredPart === 'power'
+    });
+    let ledCol = [0.04, 0.04, 0.04];
+    if (state.powered) {
+      if (state.filmCount === 0) {
+        const b = 0.5 + 0.5 * Math.sin(tSec * 8.0);
+        ledCol = [2.4 * b, 0.55 * b, 0.15 * b];
+      } else if (state.flashCharge < 0.98) {
+        const b = 0.45 + 0.55 * Math.sin(tSec * 12.0);
+        ledCol = [2.2 * b, 1.15 * b, 0.18 * b];
+      } else {
+        ledCol = [0.25, 2.1, 0.75];
+      }
+    }
+    drawPBRMesh(meshes.powerLed, dynMats.led, { albedo: [0.1, 0.1, 0.1], emissive: ledCol, matType: 5 });
+
+    // 侧面暗仓与可弹开相纸仓门
+    if (state.doorAnim > 0.01) {
+      drawPBRMesh(meshes.filmBayBack, dynMats.body, { albedo: [0.045, 0.048, 0.052], metallic: 0.0, roughness: 0.75, matType: 0 });
+      drawPBRMesh(meshes.filmBayMetal, dynMats.body, { albedo: BRUSHED_SILVER, metallic: 0.92, roughness: 0.28, matType: 2 });
+      // 有相纸时显示深黑带橙色拉环暗盒，0 张时呈现深空暗槽
+      if (state.filmCount > 0) {
+        drawPBRMesh(meshes.filmPack, dynMats.filmPack, {
+          albedo: [0.14, 0.15, 0.165],
+          metallic: 0.04,
+          roughness: 0.42,
+          matType: 0,
+          hover: state.hoveredPart === 'door'
+        });
+        drawPBRMesh(meshes.filmPackTab, dynMats.filmPack, {
+          albedo: ORANGE_SHUTTER,
+          metallic: 0.0,
+          roughness: 0.38,
+          matType: 0,
+          hover: state.hoveredPart === 'door'
+        });
+      }
+    }
+    drawPBRMesh(meshes.filmDoor, dynMats.door, {
+      albedo: [0.838, 0.822, 0.780],
+      metallic: 0.0,
+      roughness: 0.48,
+      matType: 0,
+      hover: state.hoveredPart === 'door'
+    });
+    drawPBRMesh(meshes.filmDoorInner, dynMats.door, { albedo: [0.07, 0.072, 0.076], metallic: 0.0, roughness: 0.72, matType: 0 });
+
+    // -----------------------------------------------------------------------
+    // Pass 3: 背面单色点阵屏（片元 SDF 逐像素绘制）
+    // -----------------------------------------------------------------------
+    gl.useProgram(progScreen.prog);
+    gl.uniformMatrix4fv(progScreen.u.uProjView, false, projViewMat);
+    gl.uniformMatrix4fv(progScreen.u.uModel, false, dynMats.body);
+    gl.uniformMatrix3fv(progScreen.u.uNormalMat, false, M4.normalMat3(dynMats.body));
+    gl.uniform3fv(progScreen.u.uCamPos, camPos);
+    gl.uniform1f(progScreen.u.uPower, state.powerAnim);
+    gl.uniform1f(progScreen.u.uTime, tSec);
+    gl.uniform1i(progScreen.u.uFilmCount, state.filmCount);
+    gl.uniform1i(progScreen.u.uExpStep, state.expStep);
+    gl.uniform1f(progScreen.u.uFlashCharge, state.flashCharge);
+    gl.uniform1i(progScreen.u.uFlashReady, state.flashCharge >= 0.98 ? 1 : 0);
+    gl.uniform1f(progScreen.u.uDoorOpen, state.doorAnim);
+
+    gl.bindVertexArray(meshes.screen.vao);
+    gl.drawElements(gl.TRIANGLES, meshes.screen.count, meshes.screen.type, 0);
+
+    // -----------------------------------------------------------------------
+    // Pass 4: 所有拍立得照片（程序化风景 + 10 秒化学显影）
+    // -----------------------------------------------------------------------
+    if (state.photos.length > 0) {
+      gl.useProgram(progPhoto.prog);
+      gl.uniformMatrix4fv(progPhoto.u.uProjView, false, projViewMat);
+      gl.uniform3fv(progPhoto.u.uCamPos, camPos);
+      gl.uniform1f(progPhoto.u.uFlash, state.flashBurst);
+      gl.uniform3fv(progPhoto.u.uFlashWorldPos, flashWorldPos);
+
+      gl.bindVertexArray(meshes.photo.vao);
+      for (let i = 0; i < state.photos.length; i++) {
+        const ph = state.photos[i];
+        gl.uniformMatrix4fv(progPhoto.u.uModel, false, ph.modelMat);
+        gl.uniformMatrix3fv(progPhoto.u.uNormalMat, false, M4.normalMat3(ph.modelMat));
+        gl.uniform1f(progPhoto.u.uBend, ph.bend);
+        gl.uniform1f(progPhoto.u.uSeed, ph.seed);
+        gl.uniform1i(progPhoto.u.uTheme, ph.theme);
+        gl.uniform1f(progPhoto.u.uDevelop, ph.develop);
+        gl.uniform1f(progPhoto.u.uExposure, ph.exposure);
+        gl.uniform1f(progPhoto.u.uHoverBoost, (state.dragPhoto === ph || state.hoveredPhoto === ph) ? 1.0 : 0.0);
+        gl.drawElements(gl.TRIANGLES, meshes.photo.count, meshes.photo.type, 0);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 5: 半透明光学件（镀膜镜头玻璃、取景器/测光孔玻璃、半透明菲涅尔闪光灯窗）
+    // -----------------------------------------------------------------------
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+
+    gl.useProgram(progPBR.prog);
+    gl.uniformMatrix4fv(progPBR.u.uProjView, false, projViewMat);
+    gl.uniform3fv(progPBR.u.uCamPos, camPos);
+    gl.uniform1f(progPBR.u.uFlash, state.flashBurst);
+    gl.uniform3fv(progPBR.u.uFlashWorldPos, flashWorldPos);
+
+    // 多片弧面镀膜镜头玻璃
+    drawPBRMesh(meshes.lensGlass, dynMats.barrel2, {
+      albedo: [0.05, 0.08, 0.11],
+      metallic: 0.0,
+      roughness: 0.03,
+      matType: 3,
+      alpha: 0.42
+    });
+    // 取景器前后玻璃与测光孔透镜
+    drawPBRMesh(meshes.smallGlass, dynMats.body, {
+      albedo: [0.04, 0.06, 0.09],
+      metallic: 0.0,
+      roughness: 0.04,
+      matType: 3,
+      alpha: 0.48
+    });
+    // 半透明菲涅尔闪光灯窗
+    drawPBRMesh(meshes.flashWindow, dynMats.body, {
+      albedo: [0.92, 0.94, 0.96],
+      metallic: 0.0,
+      roughness: 0.14,
+      matType: 4,
+      alpha: 0.72
+    });
+
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }
+
+  updateReadout();
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>
